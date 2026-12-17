@@ -148,9 +148,11 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
     if (!job || ["completed", "partial", "failed", "cancelled"].includes(job.state)) return;
     let active = true;
     let timer: number;
+    let consecutiveErrors = 0;
     const poll = async () => {
       try {
         const response = await apiFetch(API + "/api/jobs/" + job.id, { cache: "no-store" });
+        consecutiveErrors = 0;
         if (response.status === 404) {
           if (active) setJob((current) => current?.id === job.id ? { ...current, state: "failed", error: "Pekerjaan tidak lagi tersedia di backend." } : current);
           return;
@@ -160,7 +162,15 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
         setJob((current) => current?.id === job.id ? snapshot : current);
         if (["queued", "running"].includes(snapshot.state)) timer = window.setTimeout(poll, 800);
       } catch {
-        if (active) timer = window.setTimeout(poll, 1500);
+        consecutiveErrors += 1;
+        if (!active) return;
+        if (consecutiveErrors >= 6) {
+          setJob((current) => current?.id === job.id
+            ? { ...current, state: "failed", error: "Koneksi ke server lokal terputus. Tutup lalu buka kembali MyTools, kemudian coba lagi." }
+            : current);
+          return;
+        }
+        timer = window.setTimeout(poll, 1500);
       }
     };
     poll();

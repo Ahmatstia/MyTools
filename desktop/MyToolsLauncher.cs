@@ -258,8 +258,10 @@ namespace MyToolsDesktop
         private SplashForm _splash;
         private Process _backendProcess;
         private Process _browserProcess;
+        private System.Threading.Timer _watchdogTimer;
         private bool _startedBackendByUs;
         private bool _shuttingDown;
+        private int _restartingBackend;
 
         public MyToolsAppContext(string rootDir, int port, string baseUrl, string healthUrl)
         {
@@ -282,6 +284,7 @@ namespace MyToolsDesktop
             var menu = new ContextMenuStrip();
             menu.Items.Add("Buka Jendela MyTools", null, (s, e) => OpenOrFocusWindow());
             menu.Items.Add("Buka Folder Output", null, (s, e) => OpenOutputsFolder());
+            menu.Items.Add("Restart Server Lokal", null, (s, e) => RestartBackendAsync());
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Keluar MyTools", null, (s, e) => ShutdownAndExit());
 
@@ -389,14 +392,76 @@ namespace MyToolsDesktop
             _backendProcess = Process.Start(psi);
             if (_backendProcess == null) return false;
 
+            string logPath = Path.Combine(_rootDir, "data", "desktop-backend.log");
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(logPath));
+                File.WriteAllText(logPath, "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "] Starting MyTools backend...\r\n");
+            }
+            catch { }
+
+            object logLock = new object();
+            DataReceivedEventHandler appendLog = (s, e) =>
+            {
+                if (string.IsNullOrEmpty(e.Data)) return;
+                lock (logLock)
+                {
+                    try { File.AppendAllText(logPath, e.Data + "\r\n"); } catch { }
+                }
+            };
+
             // Drain stdout/stderr asynchronously so pipe buffers never block uvicorn/libraries.
-            _backendProcess.OutputDataReceived += (s, e) => { };
-            _backendProcess.ErrorDataReceived += (s, e) => { };
+            _backendProcess.OutputDataReceived += appendLog;
+            _backendProcess.ErrorDataReceived += appendLog;
             _backendProcess.BeginOutputReadLine();
             _backendProcess.BeginErrorReadLine();
 
             _startedBackendByUs = true;
             return true;
+        }
+
+        private void StartWatchdog()
+        {
+            if (_watchdogTimer != null) return;
+            _watchdogTimer = new System.Threading.Timer(_ =>
+            {
+                if (_shuttingDown) return;
+                if (Program.IsServerReady(_healthUrl)) return;
+                if (Interlocked.Exchange(ref _restartingBackend, 1) == 1) return;
+                try
+                {
+                    if (_shuttingDown) return;
+                    if (_backendProcess == null || _backendProcess.HasExited)
+                    {
+                        StartBackend();
+                    }
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _restartingBackend, 0);
+                }
+            }, null, 5000, 5000);
+        }
+
+        private void RestartBackendAsync()
+        {
+            if (_shuttingDown) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (Interlocked.Exchange(ref _restartingBackend, 1) == 1) return;
+                try
+                {
+                    StopBackendTree();
+                    _startedBackendByUs = false;
+                    StartBackend();
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _restartingBackend, 0);
+                }
+            });
         }
 
         private void LaunchMainWindow()
@@ -414,6 +479,8 @@ namespace MyToolsDesktop
                 ShutdownAndExit();
                 return;
             }
+
+            StartWatchdog();
 
             try
             {
@@ -461,6 +528,16 @@ namespace MyToolsDesktop
         {
             if (_shuttingDown) return;
             _shuttingDown = true;
+
+            try
+            {
+                if (_watchdogTimer != null)
+                {
+                    _watchdogTimer.Dispose();
+                    _watchdogTimer = null;
+                }
+            }
+            catch { }
 
             try
             {
