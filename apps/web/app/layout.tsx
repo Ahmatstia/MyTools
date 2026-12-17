@@ -27,6 +27,10 @@ const monoFont = JetBrains_Mono({
 export const metadata: Metadata = {
   title: "MyTools — Studio Lokal",
   description: "Studio lokal untuk mengolah foto, video, dokumen PDF, transkrip, dan riset data.",
+  icons: {
+    icon: "/favicon.ico",
+    apple: "/icon-256.png",
+  },
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
