@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowLeft, ChevronDown, ChevronRight, Clapperboard, Database, FileText, LayoutGrid } from "lucide-react";
+import { ArrowLeft, ChevronDown, ChevronRight, Clapperboard, Database, FileText, LayoutGrid, ShieldCheck } from "lucide-react";
 import { findTools, TOOL_CATEGORIES, type ToolCategory } from "@/features/tool-catalog/catalog";
 import { toolIcon } from "@/features/tool-catalog/catalog-icons";
 import { CATEGORIES, studioFeatures, studioOverview, studioForTool } from "@/features/tool-catalog/hierarchy";
@@ -19,7 +19,8 @@ export type ActiveToolId =
   | "document-scan"
   | "presentation"
   | "privacy-redactor"
-  | "adblock";
+  | "adblock"
+  | "pc-health";
 
 export function ToolNavigation({ activeTool, activeFeature, category, allNavigation = false, disabled = false, onNavigate }: {
   activeTool?: ActiveToolId;
@@ -59,7 +60,7 @@ export function ToolNavigation({ activeTool, activeFeature, category, allNavigat
   const groups = allNavigation ? TOOL_CATEGORIES : [category ?? "Media"];
   return <nav className="tool-navigation" aria-label={allNavigation ? "Semua kategori dan alat" : `Alat ${CATEGORIES[category ?? "Media"].title}`}>
     {groups.map(group => {
-      const Icon = group === "Media" ? Clapperboard : group === "Dokumen" ? FileText : Database;
+      const Icon = group === "Media" ? Clapperboard : group === "Dokumen" ? FileText : group === "Riset & Data" ? Database : ShieldCheck;
       const roots = findTools("", group);
       return <details key={group} className="tool-nav-group" open suppressHydrationWarning>
         <summary className="tool-nav-group-label"><Icon size={16} aria-hidden="true"/><span>{CATEGORIES[group].title}</span><ChevronDown size={15} className="tool-nav-chevron" aria-hidden="true"/></summary>

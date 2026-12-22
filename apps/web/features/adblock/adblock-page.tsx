@@ -343,7 +343,7 @@ export default function AdBlockPage() {
   return (
     <StudioShell
       activeTool="adblock"
-      category="Media"
+      category="Sistem & Keamanan"
       title="AdBlock & Browser Aman"
       description="Buka situs video penuh iklan tanpa pop-up, kelola database filter lokal, dan sinkronkan ke ekstensi Chrome MyTools AdBlock."
       maxWidth="wide"

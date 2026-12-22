@@ -4,6 +4,7 @@ export const CATEGORIES: Record<ToolCategory, { title: string; href: string }> =
   Media: { title: "Produksi Media", href: "/produksi-media/" },
   Dokumen: { title: "Dokumen", href: "/dokumen/" },
   "Riset & Data": { title: "Riset & Data", href: "/riset-data/" },
+  "Sistem & Keamanan": { title: "Sistem & Keamanan", href: "/sistem-keamanan/" },
 };
 export const STUDIO_OVERVIEWS: Record<StudioId, string> = { video: "video-studio", image: "image", audio: "audio-studio", pdf: "pdf", presentation: "presentation" };
 export function studioOverview(studio: StudioId) { return TOOL_CATALOG.find(tool => tool.id === STUDIO_OVERVIEWS[studio])!; }

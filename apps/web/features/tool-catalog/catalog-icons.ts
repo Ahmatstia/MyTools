@@ -1,5 +1,5 @@
 import {
-  ArrowDownToLine, AudioLines, ChartNoAxesCombined, Clapperboard, Crop,
+  Activity, ArrowDownToLine, AudioLines, ChartNoAxesCombined, Clapperboard, Crop,
   Database, FileMinus, FilePenLine, FileSearch, FileStack, Files, Film,
   Image, ImageDown, ImagePlus, Images, ListOrdered, Merge, Mic, Minimize2,
   PenTool, Presentation, RefreshCw, RotateCw, Scaling, ScanLine, Scissors,
@@ -26,6 +26,7 @@ const ICONS: Record<string, LucideIcon> = {
   adblock: ShieldCheck,
   analysis: ChartNoAxesCombined,
   scraping: Database,
+  "pc-health": Activity,
   "video-trim": Scissors,
   "video-subtitle": Captions,
   "video-compress": Minimize2,

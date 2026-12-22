@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { findTools, normalizeSearch, TOOL_CATALOG, TOOL_CATEGORIES } from "./catalog";
 
 test("catalog contains all categories and valid trailing-slash routes", () => {
-  assert.deepEqual(TOOL_CATEGORIES, ["Media", "Dokumen", "Riset & Data"]);
+  assert.deepEqual(TOOL_CATEGORIES, ["Media", "Dokumen", "Riset & Data", "Sistem & Keamanan"]);
   assert.ok(TOOL_CATALOG.length >= 17);
   for (const tool of TOOL_CATALOG) {
     assert.ok(TOOL_CATEGORIES.includes(tool.category), `invalid category on ${tool.id}`);
@@ -27,4 +27,8 @@ test("findTools filters by category and ignores Indonesian filler words", () => 
 
   const shopeeResults = findTools("ulasan shopee", "Riset & Data");
   assert.ok(shopeeResults.some((t) => t.id === "scraping"));
+
+  const sysTools = findTools("", "Sistem & Keamanan");
+  assert.ok(sysTools.some((t) => t.id === "adblock"));
+  assert.ok(sysTools.some((t) => t.id === "pc-health"));
 });

@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Net;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -267,6 +269,8 @@ namespace MyToolsDesktop
         private bool _shownTrayBalloon;
         private bool _shuttingDown;
         private int _restartingBackend;
+        private int _watchdogTicks;
+        private readonly Dictionary<string, DateTime> _alertCooldowns = new Dictionary<string, DateTime>();
 
         public MyToolsAppContext(string rootDir, int port, string baseUrl, string healthUrl)
         {
@@ -302,6 +306,7 @@ namespace MyToolsDesktop
             menu.Items.Add(openMainItem);
             menu.Items.Add("Unduh Media", null, (s, e) => OpenUrl(_baseUrl + "unduh-media/"));
             menu.Items.Add("AdBlock & Browser Aman", null, (s, e) => OpenUrl(_baseUrl + "adblock/"));
+            menu.Items.Add("Kesehatan & Monitor PC", null, (s, e) => OpenUrl(_baseUrl + "kesehatan-pc/"));
 
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Buka Folder Output", null, (s, e) => OpenOutputsFolder());
@@ -520,6 +525,10 @@ namespace MyToolsDesktop
                 if (Program.IsServerReady(_healthUrl))
                 {
                     UpdateTrayStatus(true, "Server Aktif (127.0.0.1:" + _port + ")");
+                    if (++_watchdogTicks % 12 == 1)
+                    {
+                        PollHealthAlerts();
+                    }
                     return;
                 }
                 UpdateTrayStatus(false, "Memulihkan server lokal…");
@@ -538,6 +547,48 @@ namespace MyToolsDesktop
                     Interlocked.Exchange(ref _restartingBackend, 0);
                 }
             }, null, 5000, 5000);
+        }
+
+        private void PollHealthAlerts()
+        {
+            try
+            {
+                var req = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + _port + "/api/pc-health/alerts");
+                req.Method = "GET";
+                req.Timeout = 2000;
+                req.ReadWriteTimeout = 2000;
+                req.Proxy = null;
+                string json;
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var reader = new StreamReader(resp.GetResponseStream()))
+                {
+                    json = reader.ReadToEnd();
+                }
+                if (string.IsNullOrEmpty(json) || json.IndexOf("\"count\":0", StringComparison.Ordinal) >= 0) return;
+
+                var matches = Regex.Matches(
+                    json,
+                    "\"id\":\"([^\"]+)\",\"severity\":\"([^\"]+)\",\"title\":\"([^\"]+)\",\"message\":\"([^\"]+)\""
+                );
+                DateTime now = DateTime.UtcNow;
+                foreach (Match m in matches)
+                {
+                    string id = m.Groups[1].Value;
+                    string severity = m.Groups[2].Value;
+                    string title = Regex.Unescape(m.Groups[3].Value);
+                    string message = Regex.Unescape(m.Groups[4].Value);
+                    DateTime last;
+                    if (_alertCooldowns.TryGetValue(id, out last) && (now - last).TotalMinutes < 30) continue;
+                    _alertCooldowns[id] = now;
+                    ShowBalloon(
+                        "MyTools · " + title,
+                        message,
+                        severity == "critical" ? ToolTipIcon.Error : ToolTipIcon.Warning
+                    );
+                    break;
+                }
+            }
+            catch { }
         }
 
         private void RestartBackendAsync()

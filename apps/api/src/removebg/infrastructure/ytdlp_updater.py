@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.metadata
+import shutil
 import subprocess
 import sys
 import threading
@@ -150,7 +151,20 @@ def update_ytdlp() -> dict:
         _state["last_error"] = None
 
     try:
-        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--no-input", "yt-dlp"]
+        uv_exe = shutil.which("uv")
+        has_pip = False
+        try:
+            importlib.import_module("pip")
+            has_pip = True
+        except Exception:
+            has_pip = False
+
+        if has_pip:
+            cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--no-input", "yt-dlp"]
+        elif uv_exe:
+            cmd = [uv_exe, "pip", "install", "--python", sys.executable, "--upgrade", "yt-dlp"]
+        else:
+            cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--no-input", "yt-dlp"]
         proc = subprocess.run(
             cmd,
             capture_output=True,

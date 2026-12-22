@@ -39,7 +39,7 @@ from removebg.domain import Cancelled
 from removebg.infrastructure.media import inspect_video, read_photo
 from removebg.infrastructure.adblock_engine import adblock_engine
 from removebg.infrastructure.browser_capture import run_browser_capture, run_safe_browser, sanitize_download_headers
-from removebg.infrastructure import ytdlp_updater
+from removebg.infrastructure import pc_health, ytdlp_updater
 from removebg.modules.decision_support.presentation.router import router as decision_support_router
 
 logger = logging.getLogger(__name__)
@@ -1317,6 +1317,68 @@ async def run_ytdlp_update():
         return await run_in_threadpool(ytdlp_updater.update_ytdlp)
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
+
+
+@app.get("/api/pc-health/overview")
+async def get_pc_health_overview(force: bool = False, snapshot: bool = False):
+    return await run_in_threadpool(pc_health.get_full_health_overview, force, snapshot)
+
+
+@app.get("/api/pc-health/live")
+async def get_pc_health_live():
+    return await run_in_threadpool(pc_health.get_live_telemetry)
+
+
+@app.get("/api/pc-health/alerts")
+async def get_pc_health_alerts():
+    return await run_in_threadpool(pc_health.get_active_alerts)
+
+
+@app.post("/api/pc-health/fix-pcie-aspm")
+async def fix_pc_health_pcie_aspm():
+    try:
+        return await run_in_threadpool(pc_health.set_pcie_aspm_ac_off)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+
+
+@app.post("/api/pc-health/clean-cache")
+async def clean_pc_health_cache():
+    with state_lock:
+        active_paths = {
+            Path(item["path"])
+            for job in jobs.values()
+            if job.get("state") in {"queued", "running"}
+            for item in (job.get("files") or {}).values()
+            if item.get("path")
+        }
+        active_paths.update(
+            Path(u["path"]) for u in uploads.values() if u.get("in_use") and u.get("path")
+        )
+    return await run_in_threadpool(pc_health.clean_mytools_cache, active_paths)
+
+
+@app.get("/api/pc-health/report")
+async def download_pc_health_report(format: str = "md"):
+    overview = await run_in_threadpool(pc_health.get_full_health_overview, False, False)
+    if format == "json":
+        return Response(
+            json.dumps(overview, ensure_ascii=False, indent=2),
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="mytools-kesehatan-pc.json"',
+                "Cache-Control": "no-store",
+            },
+        )
+    md = pc_health.format_health_report_markdown(overview)
+    return Response(
+        md,
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="mytools-kesehatan-pc.md"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.post("/api/adblock/lists/sync")

@@ -12,6 +12,7 @@ const NAV_LINKS: Array<{ key: HeaderNavKey; label: string; href: string }> = [
   { key: "Media", label: "Produksi Media", href: "/produksi-media/" },
   { key: "Dokumen", label: "Dokumen", href: "/dokumen/" },
   { key: "Riset & Data", label: "Riset & Data", href: "/riset-data/" },
+  { key: "Sistem & Keamanan", label: "Sistem & Keamanan", href: "/sistem-keamanan/" },
 ];
 
 type Props = {
