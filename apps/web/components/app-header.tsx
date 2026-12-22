@@ -1,6 +1,6 @@
 "use client";
 
-import { Layers, Menu, Search } from "lucide-react";
+import { Menu, Search } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { ToolCategory } from "@/features/tool-catalog/catalog";
 import { ToolCommandDialog } from "@/components/tool-command-dialog";
@@ -67,7 +67,7 @@ export function AppHeader({
               }}
             >
               <span className="app-brand-mark" aria-hidden="true">
-                <Layers size={17} strokeWidth={2.2} />
+                <img src="/logo.png" alt="" width={32} height={32} className="app-brand-logo" />
               </span>
               <span className="app-brand-wordmark">MyTools</span>
             </a>

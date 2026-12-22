@@ -180,7 +180,7 @@ namespace MyToolsDesktop
         {
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(340, 128);
+            ClientSize = new Size(370, 134);
             BackColor = Color.FromArgb(255, 255, 255);
             ShowInTaskbar = true;
             Text = "MyTools";
@@ -193,22 +193,36 @@ namespace MyToolsDesktop
                 BackColor = Color.FromArgb(13, 148, 136)
             };
 
+            if (appIcon != null)
+            {
+                var logoBox = new PictureBox
+                {
+                    Size = new Size(52, 52),
+                    Location = new Point(24, 34),
+                    SizeMode = PictureBoxSizeMode.Zoom,
+                    Image = new Icon(appIcon, 48, 48).ToBitmap()
+                };
+                Controls.Add(logoBox);
+            }
+
+            int textX = appIcon != null ? 90 : 26;
+
             var titleLabel = new Label
             {
                 Text = "MyTools",
                 Font = new Font("Segoe UI", 16f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(23, 33, 30),
                 AutoSize = true,
-                Location = new Point(26, 26)
+                Location = new Point(textX, 26)
             };
 
             var subtitleLabel = new Label
             {
-                Text = "Studio lokal untuk media, dokumen, dan riset",
+                Text = "Studio lokal untuk media, dokumen, dan PC",
                 Font = new Font("Segoe UI", 8.5f, FontStyle.Regular),
                 ForeColor = Color.FromArgb(105, 119, 114),
                 AutoSize = true,
-                Location = new Point(28, 58)
+                Location = new Point(textX + 2, 58)
             };
 
             _statusLabel = new Label
@@ -217,7 +231,7 @@ namespace MyToolsDesktop
                 Font = new Font("Segoe UI", 9f, FontStyle.Regular),
                 ForeColor = Color.FromArgb(13, 148, 136),
                 AutoSize = true,
-                Location = new Point(28, 86)
+                Location = new Point(textX + 2, 88)
             };
 
             Controls.Add(accentBar);

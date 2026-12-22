@@ -1,97 +1,71 @@
-"""Generate the MyTools desktop (.ico) and web favicon matching the brand mark."""
+"""Generate full-bleed multi-size desktop (.ico) and web icons from assets/mytools.ico."""
 
 from pathlib import Path
-from PIL import Image, ImageDraw
+from PIL import Image, ImageFilter
 
 ROOT = Path(__file__).resolve().parent.parent
+SOURCE_ICO = ROOT / "assets" / "mytools.ico"
 OUT_ICO = ROOT / "desktop" / "mytools.ico"
 WEB_FAVICON = ROOT / "apps" / "web" / "public" / "favicon.ico"
 WEB_ICON_PNG = ROOT / "apps" / "web" / "public" / "icon-256.png"
+WEB_LOGO_PNG = ROOT / "apps" / "web" / "public" / "logo.png"
 
 
-def draw_mytools_icon(size: int = 512) -> Image.Image:
-    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-    px = img.load()
+def _load_master_rgba(path: Path) -> Image.Image:
+    im = Image.open(path)
+    if hasattr(im, "ico") and im.ico:
+        largest = max(im.ico.sizes(), key=lambda s: s[0] * s[1])
+        rgba = im.ico.getimage(largest).convert("RGBA")
+    else:
+        rgba = im.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    bbox = alpha.point(lambda a: 255 if a >= 10 else 0).getbbox()
+    return rgba.crop(bbox) if bbox else rgba
 
-    # Rounded square mask + diagonal teal gradient (#15aa9b -> #087b72)
-    margin = int(size * 0.06)
-    radius = int(size * 0.24)
-    mask = Image.new("L", (size, size), 0)
-    mask_draw = ImageDraw.Draw(mask)
-    mask_draw.rounded_rectangle(
-        [margin, margin, size - margin - 1, size - margin - 1],
-        radius=radius,
-        fill=255,
-    )
 
-    c1 = (21, 170, 155)
-    c2 = (8, 123, 114)
-    span = max(1, (size - 2 * margin) * 2)
-    for y in range(margin, size - margin):
-        for x in range(margin, size - margin):
-            t = min(1.0, max(0.0, ((x - margin) + (y - margin)) / span))
-            r = int(c1[0] + (c2[0] - c1[0]) * t)
-            g = int(c1[1] + (c2[1] - c1[1]) * t)
-            b = int(c1[2] + (c2[2] - c1[2]) * t)
-            px[x, y] = (r, g, b, 255)
+def _render_sized(cropped: Image.Image, size: int, fill_ratio: float = 0.97) -> Image.Image:
+    cw, ch = cropped.size
+    target = max(1, int(round(size * fill_ratio)))
+    scale = min(target / cw, target / ch)
+    nw = max(1, int(round(cw * scale)))
+    nh = max(1, int(round(ch * scale)))
 
-    img.putalpha(mask)
+    resized = cropped.resize((nw, nh), Image.Resampling.LANCZOS)
+    if size <= 48:
+        # Sharpen RGB channels only so transparent edges remain silky smooth
+        r, g, b, a = resized.split()
+        rgb = Image.merge("RGB", (r, g, b)).filter(ImageFilter.UnsharpMask(radius=0.7, percent=80, threshold=2))
+        resized = Image.merge("RGBA", (*rgb.split(), a))
 
-    # Subtle inner highlight border
-    draw = ImageDraw.Draw(img)
-    draw.rounded_rectangle(
-        [margin + 2, margin + 2, size - margin - 3, size - margin - 3],
-        radius=max(1, radius - 2),
-        outline=(255, 255, 255, 45),
-        width=max(2, size // 128),
-    )
-
-    # Stylized white scissors mark (matching Lucide Scissors in brand-mark)
-    s = size / 24.0
-    stroke = max(4, int(round(2.15 * s)))
-    white = (255, 255, 255, 255)
-
-    # Two handle rings on left
-    def ring(cx: float, cy: float, r: float):
-        bbox = [
-            int(round((cx - r) * s)),
-            int(round((cy - r) * s)),
-            int(round((cx + r) * s)),
-            int(round((cy + r) * s)),
-        ]
-        draw.ellipse(bbox, outline=white, width=stroke)
-
-    ring(7.2, 7.2, 2.7)
-    ring(7.2, 16.8, 2.7)
-
-    # Crossing blades
-    def line(x1: float, y1: float, x2: float, y2: float):
-        p1 = (int(round(x1 * s)), int(round(y1 * s)))
-        p2 = (int(round(x2 * s)), int(round(y2 * s)))
-        draw.line([p1, p2], fill=white, width=stroke)
-        cap_r = stroke // 2
-        for px_c, py_c in (p1, p2):
-            draw.ellipse([px_c - cap_r, py_c - cap_r, px_c + cap_r, py_c + cap_r], fill=white)
-
-    line(9.3, 9.1, 18.8, 17.6)
-    line(9.3, 14.9, 18.8, 6.4)
-
-    return img
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    canvas.paste(resized, ((size - nw) // 2, (size - nh) // 2), resized)
+    return canvas
 
 
 def main():
-    icon_512 = draw_mytools_icon(512)
-    sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
+    if not SOURCE_ICO.is_file():
+        raise FileNotFoundError(f"Master icon tidak ditemukan: {SOURCE_ICO}")
+
+    cropped = _load_master_rgba(SOURCE_ICO)
+
+    desktop_sizes = [16, 24, 32, 48, 64, 128, 256]
+    desktop_frames = [_render_sized(cropped, s, fill_ratio=0.97) for s in desktop_sizes]
 
     OUT_ICO.parent.mkdir(parents=True, exist_ok=True)
-    icon_512.save(OUT_ICO, format="ICO", sizes=sizes)
+    desktop_frames[-1].save(OUT_ICO, format="ICO", append_images=desktop_frames[:-1])
+    desktop_frames[-1].save(SOURCE_ICO, format="ICO", append_images=desktop_frames[:-1])
 
     WEB_FAVICON.parent.mkdir(parents=True, exist_ok=True)
-    icon_512.save(WEB_FAVICON, format="ICO", sizes=[(16, 16), (32, 32), (48, 48)])
-    icon_512.resize((256, 256), Image.Resampling.LANCZOS).save(WEB_ICON_PNG, format="PNG")
+    fav_frames = [_render_sized(cropped, s, fill_ratio=0.97) for s in [16, 24, 32, 48, 64]]
+    fav_frames[-1].save(WEB_FAVICON, format="ICO", append_images=fav_frames[:-1])
+    desktop_frames[-1].save(WEB_ICON_PNG, format="PNG", optimize=True)
+    _render_sized(cropped, 128, fill_ratio=0.96).save(WEB_LOGO_PNG, format="PNG", optimize=True)
+
     print(f"Generated: {OUT_ICO}")
+    print(f"Generated: {SOURCE_ICO}")
     print(f"Generated: {WEB_FAVICON}")
     print(f"Generated: {WEB_ICON_PNG}")
+    print(f"Generated: {WEB_LOGO_PNG}")
 
 
 if __name__ == "__main__":

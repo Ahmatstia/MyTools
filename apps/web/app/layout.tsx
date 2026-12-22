@@ -28,7 +28,11 @@ export const metadata: Metadata = {
   title: "MyTools — Studio Lokal",
   description: "Studio lokal untuk mengolah foto, video, dokumen PDF, transkrip, dan riset data.",
   icons: {
-    icon: "/favicon.ico",
+    icon: [
+      { url: "/favicon.ico", sizes: "any" },
+      { url: "/icon-256.png", type: "image/png", sizes: "256x256" },
+    ],
+    shortcut: "/favicon.ico",
     apple: "/icon-256.png",
   },
 };
