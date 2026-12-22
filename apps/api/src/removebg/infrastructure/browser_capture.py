@@ -182,13 +182,19 @@ COSMETIC_AND_OVERLAY_CLEANER_SCRIPT = """
     }
   `;
   const SCAM_PHRASES = [
+    'click allow',
+    'press allow',
+    'tap allow',
+    'e-captcha',
+    'if you are not a robot',
+    'confirm you\'re not a robot',
     'enter the verification code',
     'resend code',
-    'click allow to continue',
-    'press allow to watch',
     'your device is infected',
     'virus detected',
-    'update your browser to watch',
+    'update your browser',
+    'enable notifications to',
+    'subscribe to continue',
   ];
   const REAL_CAPTCHA = 'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .cf-turnstile, .g-recaptcha, .h-captcha';
   function injectStyle() {
@@ -210,20 +216,30 @@ COSMETIC_AND_OVERLAY_CLEANER_SCRIPT = """
         if (style.position !== 'fixed' && style.position !== 'absolute') continue;
         const z = parseInt(style.zIndex || '0', 10);
         const rect = el.getBoundingClientRect();
-        const covers = rect.width >= vw * 0.65 && rect.height >= vh * 0.65;
-        if (!covers) continue;
-        const text = (el.innerText || '').trim().toLowerCase();
+        if (rect.width < 120 || rect.height < 50) continue;
+        const covers = rect.width >= vw * 0.6 && rect.height >= vh * 0.6;
+        let text = (el.innerText || '').trim();
+        if (!text && el.shadowRoot) { try { text = (el.shadowRoot.textContent || '').trim(); } catch (e) {} }
+        text = text.toLowerCase();
         const transparent = style.opacity === '0' || style.backgroundColor === 'rgba(0, 0, 0, 0)' || style.backgroundColor === 'transparent';
-        if (z >= 50 && transparent && !text) {
+        if (covers && z >= 50 && transparent && !text) {
           if (el.querySelector && el.querySelector('video, iframe, img.thumbnail, .video-link, button')) continue;
           el.style.setProperty('pointer-events', 'none', 'important');
           el.style.setProperty('display', 'none', 'important');
           continue;
         }
-        if (z >= 9999 && style.position === 'fixed' && !(el.querySelector && el.querySelector('video'))) {
-          if (SCAM_PHRASES.some(p => text.includes(p)) || (hasPlayer && text.includes('not a robot') && z >= 100000)) {
+        const hasVideo = Boolean(el.querySelector && el.querySelector('video'));
+        if (!hasVideo && (z >= 100 || style.position === 'fixed')) {
+          if (SCAM_PHRASES.some(p => text.includes(p)) || (hasPlayer && text.includes('not a robot') && z >= 100)) {
             el.style.setProperty('pointer-events', 'none', 'important');
             el.style.setProperty('display', 'none', 'important');
+            continue;
+          }
+          if (hasPlayer && style.position === 'fixed' && z >= 999999 && (el.parentElement === document.body || el.parentElement === document.documentElement)) {
+            if (!(el.querySelector && el.querySelector('video, #player, #videq_iframe, .video-link'))) {
+              el.style.setProperty('pointer-events', 'none', 'important');
+              el.style.setProperty('display', 'none', 'important');
+            }
           }
         }
       }

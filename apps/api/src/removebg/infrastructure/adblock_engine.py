@@ -200,6 +200,35 @@ SMARTLINK_URL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Essential platforms & shortlinks that community blocklists must NEVER block
+PROTECTED_NEVER_BLOCK_DOMAINS: frozenset[str] = frozenset({
+    "t.co",
+    "x.com",
+    "twitter.com",
+    "twimg.com",
+    "bit.ly",
+    "tinyurl.com",
+    "s.id",
+    "t.me",
+    "youtube.com",
+    "youtu.be",
+    "tiktok.com",
+    "instagram.com",
+    "google.com",
+    "gstatic.com",
+    "googleapis.com",
+    "github.com",
+    "githubusercontent.com",
+    "cdnjs.cloudflare.com",
+    "jsdelivr.net",
+    "unpkg.com",
+    "whatsapp.com",
+    "telegram.org",
+    "discord.com",
+    "reddit.com",
+    "vimeo.com",
+})
+
 # Affiliate redirector domains frequently abused for forced popunder/same-tab hijacks on video sites
 AFFILIATE_HIJACK_DOMAINS: frozenset[str] = frozenset({
     "s.shopee.co.id",
@@ -528,7 +557,7 @@ class AdBlockEngine:
                 return True, "smartlink_ad"
             if domain_in_set(host, BUILTIN_AD_DOMAINS):
                 return True, "builtin_ad_domain"
-            if domain_in_set(host, self._community_domains):
+            if host not in PROTECTED_NEVER_BLOCK_DOMAINS and domain_in_set(host, self._community_domains):
                 return True, "community_list"
 
         page_base = base_domain(page_host) if page_host else ""
@@ -606,13 +635,16 @@ class AdBlockEngine:
             priority_domains: list[str] = []
             seen: set[str] = set()
 
-            def add_many(items):
+            def add_many(items, allow_protected=False):
                 for dom in items:
-                    if dom and dom not in seen and not domain_in_set(dom, self._whitelist_set):
-                        seen.add(dom)
-                        priority_domains.append(dom)
+                    if not dom or dom in seen or domain_in_set(dom, self._whitelist_set):
+                        continue
+                    if not allow_protected and dom in PROTECTED_NEVER_BLOCK_DOMAINS:
+                        continue
+                    seen.add(dom)
+                    priority_domains.append(dom)
 
-            add_many(custom_block)
+            add_many(custom_block, allow_protected=True)
             add_many(sorted(BUILTIN_AD_DOMAINS))
             for sid in ("peter_lowe", "adaway", "oisd_small", "stevenblack"):
                 path = self._lists_dir / f"{sid}.txt"
@@ -641,7 +673,7 @@ class AdBlockEngine:
             })
             rule_id += 1
 
-        # Native MV3 RE2 regexFilter rules for rotating hex domains, hex loader scripts & SmartLink redirects
+        # Compact RE2 regexFilter rules (strictly under Chrome's 2KB compiled regex memory limit)
         regex_rules = [
             {
                 "id": rule_id,
@@ -649,6 +681,7 @@ class AdBlockEngine:
                 "action": {"type": "block"},
                 "condition": {
                     "regexFilter": "^https?://[0-9a-f]{8,}\\.[0-9a-f]{8,}\\.[a-z]{2,6}/",
+                    "isUrlFilterCaseSensitive": False,
                     "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest", "image", "ping", "other", "websocket"],
                 },
             },
@@ -658,16 +691,19 @@ class AdBlockEngine:
                 "action": {"type": "block"},
                 "condition": {
                     "regexFilter": "^https?://[^/]+/(smart|afu|pop|popunder|clicktrack)\\.php\\?",
+                    "isUrlFilterCaseSensitive": False,
                     "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest", "other"],
                 },
             },
             {
                 "id": rule_id + 2,
-                "priority": 3,
+                "priority": 2,
                 "action": {"type": "block"},
                 "condition": {
-                    "regexFilter": "[?&](ymid=[0-9A-Fa-f-]{16,}|zoneid=[0-9]+&|var_3=[0-9]+_[A-Z]{2}_)",
-                    "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest", "other"],
+                    "regexFilter": "^https?://[^/]+/[0-9a-f]{12,}\\.js(\\?|$)",
+                    "isUrlFilterCaseSensitive": False,
+                    "domainType": "thirdParty",
+                    "resourceTypes": ["script"],
                 },
             },
             {
@@ -675,46 +711,57 @@ class AdBlockEngine:
                 "priority": 2,
                 "action": {"type": "block"},
                 "condition": {
-                    "regexFilter": "^https?://[^/]+/[0-9a-f]{24,64}\\.js(\\?|$)",
-                    "domainType": "thirdParty",
-                    "resourceTypes": ["script"],
-                },
-            },
-            {
-                "id": rule_id + 4,
-                "priority": 2,
-                "action": {"type": "block"},
-                "condition": {
                     "regexFilter": "^https?://[^/]+/(vast|vpaid|preroll|midroll|popunder)(/|\\.|\\?|$)",
+                    "isUrlFilterCaseSensitive": False,
                     "domainType": "thirdParty",
                     "resourceTypes": ["script", "xmlhttprequest", "sub_frame", "media", "other"],
-                },
-            },
-            {
-                "id": rule_id + 5,
-                "priority": 4,
-                "action": {"type": "block"},
-                "condition": {
-                    "regexFilter": "shopee\\.co\\.id/(universal-link|opaanlp)|[?&](uls_trackid=|mmp_pid=|gads_t_sig=|aff_short_key=|utm_medium=affiliates)",
-                    "domainType": "thirdParty",
-                    "excludedInitiatorDomains": [
-                        "shopee.co.id", "x.com", "twitter.com", "google.com",
-                        "whatsapp.com", "telegram.org", "127.0.0.1", "localhost",
-                    ],
-                    "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest", "other"],
                 },
             },
         ]
         rules.extend(regex_rules)
         rule_id += len(regex_rules)
 
+        # Ultra-fast urlFilter rules (0 regex memory) for SmartLink tracking params
+        for param_token in ("&ymid=", "?ymid=", "&var_3=", "?var_3=", "&zoneid=", "?zoneid="):
+            rules.append({
+                "id": rule_id,
+                "priority": 3,
+                "action": {"type": "block"},
+                "condition": {
+                    "urlFilter": param_token,
+                    "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest", "other"],
+                },
+            })
+            rule_id += 1
+
         # Block third-party forced affiliate redirects (Shopee/Lazada/Tokopedia/Involve) from unrelated video/ad sites
         # Normal shopping directly on Shopee/WhatsApp/Google/X stays 100% unaffected.
         affiliate_excluded = [
             "shopee.co.id", "lazada.co.id", "tokopedia.com",
-            "x.com", "twitter.com", "google.com", "whatsapp.com",
+            "x.com", "twitter.com", "t.co", "google.com", "whatsapp.com",
             "telegram.org", "127.0.0.1", "localhost",
         ]
+        for aff_pattern in (
+            "||shopee.co.id/universal-link",
+            "||shopee.co.id/opaanlp",
+            "uls_trackid=",
+            "mmp_pid=",
+            "gads_t_sig=",
+            "aff_short_key=",
+            "utm_medium=affiliates",
+        ):
+            rules.append({
+                "id": rule_id,
+                "priority": 4,
+                "action": {"type": "block"},
+                "condition": {
+                    "urlFilter": aff_pattern,
+                    "domainType": "thirdParty",
+                    "excludedInitiatorDomains": affiliate_excluded,
+                    "resourceTypes": ["main_frame", "sub_frame", "script", "xmlhttprequest", "other"],
+                },
+            })
+            rule_id += 1
         for aff_dom in sorted(AFFILIATE_HIJACK_DOMAINS):
             rules.append({
                 "id": rule_id,
@@ -729,20 +776,22 @@ class AdBlockEngine:
             })
             rule_id += 1
 
-        # Block rules for ad & popunder domains (priority=1)
-        # Note: MV3 uses "ping" (not "beacon") in standard resourceTypes
-        resource_types = [
-            "main_frame", "script", "xmlhttprequest", "sub_frame", "image",
+        # Block rules for curated built-in & custom ad/popunder domains (include main_frame so popunder tabs fail fast)
+        # General community domains only block subresources (never main_frame) so legitimate links/shortlinks never show "is blocked".
+        subresource_types = [
+            "script", "xmlhttprequest", "sub_frame", "image",
             "ping", "media", "other", "websocket",
         ]
+        strict_ad_set = set(custom_block) | set(BUILTIN_AD_DOMAINS)
         for dom in priority_domains:
+            rtypes = (["main_frame"] + subresource_types) if dom in strict_ad_set else subresource_types
             rules.append({
                 "id": rule_id,
                 "priority": 1,
                 "action": {"type": "block"},
                 "condition": {
                     "urlFilter": f"||{dom}^",
-                    "resourceTypes": resource_types,
+                    "resourceTypes": rtypes,
                 },
             })
             rule_id += 1

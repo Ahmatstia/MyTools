@@ -225,7 +225,27 @@
   window.addEventListener("click", handleClickCapture, true);
   window.addEventListener("auxclick", handleClickCapture, true);
 
-  // 7. Block notification permission spam
+  // 7. Expose closed shadow roots of injected ad widgets so cosmetic cleaner can inspect scam text
+  try {
+    const origAttachShadow = Element.prototype.attachShadow;
+    if (typeof origAttachShadow === "function") {
+      Element.prototype.attachShadow = function (init) {
+        if (shieldActive && init && init.mode === "closed") {
+          const tag = (this.tagName || "").toLowerCase();
+          // Keep standard built-in/custom UI unaffected, only inspect generic div/span/aside ad hosts
+          if (tag === "div" || tag === "span" || tag === "aside" || tag === "section") {
+            try {
+              this.setAttribute("data-mytools-shadow-host", "1");
+              return origAttachShadow.call(this, { ...init, mode: "open" });
+            } catch {}
+          }
+        }
+        return origAttachShadow.apply(this, arguments);
+      };
+    }
+  } catch {}
+
+  // 8. Block notification permission spam
   try {
     if (typeof Notification !== "undefined") {
       const origReq = Notification.requestPermission;

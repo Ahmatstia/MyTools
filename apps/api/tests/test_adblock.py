@@ -154,6 +154,8 @@ def test_chrome_extension_bundle_structure_and_manifest_integrity():
     assert len(rules) >= 100
     assert len(rules) <= 30_000
     assert all(isinstance(r.get("id"), int) and r["id"] > 0 for r in rules[:200])
+    # Essential shortlinks like t.co must never be exported into the blocklist
+    assert not any(r.get("condition", {}).get("urlFilter") == "||t.co^" for r in rules)
 
 
 def test_adblock_api_endpoints_enforce_token_and_work_end_to_end(tmp_path, monkeypatch):

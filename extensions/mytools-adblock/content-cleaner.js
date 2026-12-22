@@ -24,14 +24,20 @@
   `;
 
   const SCAM_OVERLAY_PHRASES = [
+    "click allow",
+    "press allow",
+    "tap allow",
+    "e-captcha",
+    "if you are not a robot",
+    "confirm you're not a robot",
     "enter the verification code",
+    "verification code:",
     "resend code",
-    "click allow to continue",
-    "press allow to watch",
-    "click allow to watch",
     "your device is infected",
     "virus detected",
-    "update your browser to watch",
+    "update your browser",
+    "enable notifications to",
+    "subscribe to continue",
     "continue to video",
   ];
 
@@ -43,8 +49,47 @@
   let pendingCount = 0;
   let flushTimer = null;
   let sweepScheduled = false;
+  let sweepInterval = null;
+  let domObserver = null;
+
+  function isContextAlive() {
+    try {
+      return Boolean(typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  }
+
+  function teardownOrphaned() {
+    active = false;
+    if (sweepInterval) {
+      clearInterval(sweepInterval);
+      sweepInterval = null;
+    }
+    if (domObserver) {
+      try { domObserver.disconnect(); } catch {}
+      domObserver = null;
+    }
+  }
+
+  function safeSendMessage(payload) {
+    if (!isContextAlive()) {
+      teardownOrphaned();
+      return;
+    }
+    try {
+      const p = chrome.runtime.sendMessage(payload);
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } catch {
+      teardownOrphaned();
+    }
+  }
 
   function queueBlocked(n = 1) {
+    if (!isContextAlive()) {
+      teardownOrphaned();
+      return;
+    }
     pendingCount += n;
     if (flushTimer) return;
     flushTimer = setTimeout(() => {
@@ -52,7 +97,7 @@
       pendingCount = 0;
       flushTimer = null;
       if (count > 0) {
-        chrome.runtime.sendMessage({ type: "BLOCKED_EVENT", count }).catch(() => {});
+        safeSendMessage({ type: "BLOCKED_EVENT", count });
       }
     }, 300);
   }
@@ -64,7 +109,7 @@
   window.addEventListener("__mytools_real_link_click", (ev) => {
     const href = ev?.detail?.href;
     if (href) {
-      chrome.runtime.sendMessage({ type: "USER_LINK_CLICK", href }).catch(() => {});
+      safeSendMessage({ type: "USER_LINK_CLICK", href });
     }
   });
 
@@ -83,40 +128,72 @@
     (document.head || document.documentElement).appendChild(style);
   }
 
-  function isScamAdOverlay(el, style, rect, vw, vh) {
+  function getElementText(el) {
+    let text = (el.innerText || "").trim();
+    if (!text && el.shadowRoot) {
+      try { text = (el.shadowRoot.textContent || "").trim(); } catch {}
+    }
+    return text.toLowerCase();
+  }
+
+  function isScamAdOverlay(el, style, rect, vw, vh, hasPlayerBehind) {
     if (el.querySelector && el.querySelector(REAL_CAPTCHA_SELECTOR)) return false;
-    const covers = rect.width >= vw * 0.65 && rect.height >= vh * 0.65;
-    if (!covers) return false;
+    if (el.shadowRoot && el.shadowRoot.querySelector && el.shadowRoot.querySelector(REAL_CAPTCHA_SELECTOR)) return false;
 
     const z = parseInt(style.zIndex || "0", 10);
-    const text = (el.innerText || "").trim().toLowerCase();
+    const text = getElementText(el);
+    const covers = rect.width >= vw * 0.6 && rect.height >= vh * 0.6;
+    const isMediumOrCard = rect.width >= 180 && rect.height >= 60;
+    const hasVideoInside = Boolean(el.querySelector && el.querySelector("video"));
 
     // 1. Transparent click-hijacking shield (empty text, covering screen)
     const transparent =
       style.opacity === "0" ||
       style.backgroundColor === "rgba(0, 0, 0, 0)" ||
       style.backgroundColor === "transparent";
-    if (z >= 50 && transparent && !text) {
+    if (covers && z >= 50 && transparent && !text) {
       if (el.querySelector && el.querySelector("video, iframe, img.thumbnail, .video-link, button, input")) return false;
       return true;
     }
 
-    // 2. Opaque fake interstitial/vignette scam overlay injected on top of pages (e.g. Monetag fake "Confirm you're not a robot / Enter the verification code / Resend code")
-    if (z >= 9999 && style.position === "fixed" && !(el.querySelector && el.querySelector("video"))) {
+    // 2. Floating / centered / corner scam & in-page-push popups (ANY card size, e.g. "Click Allow if you are not a robot / E-CAPTCHA")
+    if (isMediumOrCard && !hasVideoInside && (z >= 100 || style.position === "fixed")) {
       if (SCAM_OVERLAY_PHRASES.some((phrase) => text.includes(phrase))) {
         return true;
       }
-      // Fake "confirm you're not a robot" overlay without any genuine captcha widget on a video/embed page
-      const hasPlayerBehind = Boolean(document.querySelector("video, #player, .video-link, #videq_iframe, .video-content"));
-      if (hasPlayerBehind && text.includes("not a robot") && z >= 100000) {
+      if (hasPlayerBehind && text.includes("not a robot") && z >= 100) {
         return true;
       }
     }
 
-    // 3. Fullscreen fixed blank/ad iframe injected at max z-index
-    if (el.tagName === "IFRAME" && style.position === "fixed" && z >= 999999) {
+    // 3. Max z-index floating or fullscreen ad vignette/push container injected directly onto body/html above a video player
+    if (
+      hasPlayerBehind &&
+      !hasVideoInside &&
+      style.position === "fixed" &&
+      (el.parentElement === document.body || el.parentElement === document.documentElement) &&
+      (
+        z >= 2000000000 ||
+        (z >= 999999 && (el.shadowRoot || el.getAttribute("data-mytools-shadow-host") === "1" || (rect.width < vw * 0.95 && rect.height < vh * 0.95)))
+      )
+    ) {
+      if (!(el.querySelector && el.querySelector("video, #player, #videq_iframe, .video-link"))) {
+        return true;
+      }
+    }
+
+    // 4. Floating or fullscreen fixed ad iframe injected at high z-index (centered card, corner push, or fullscreen vignette)
+    if (el.tagName === "IFRAME" && style.position === "fixed" && z >= 9999) {
       const src = (el.getAttribute("src") || "").toLowerCase();
-      if (!src || src === "about:blank" || /smart\.php|ymid=|zoneid=|exoclick|adsterra|u-tk\.com|samletfalco/.test(src)) {
+      const isSameSite = Boolean(src.startsWith("/") || (location.hostname && src.includes(location.hostname.toLowerCase())));
+      if (
+        !src ||
+        src === "about:blank" ||
+        src.startsWith("blob:") ||
+        src.startsWith("data:") ||
+        /smart\.php|ymid=|zoneid=|exoclick|adsterra|u-tk\.com|samletfalco|pop|ads/.test(src) ||
+        (hasPlayerBehind && !isSameSite && z >= 99999)
+      ) {
         return true;
       }
     }
@@ -124,24 +201,79 @@
     return false;
   }
 
+  // Listen for child scam-vignette iframes requesting self-removal from parent DOM
+  window.addEventListener("message", (ev) => {
+    if (!active || !blockOverlays || !ev.data || ev.data.__mytoolsKillFrame !== true) return;
+    try {
+      for (const frame of document.querySelectorAll("iframe")) {
+        if (frame.contentWindow === ev.source) {
+          frame.style.setProperty("display", "none", "important");
+          frame.style.setProperty("pointer-events", "none", "important");
+          try { frame.remove(); } catch {}
+          queueBlocked(1);
+          break;
+        }
+      }
+    } catch {}
+  });
+
+  function checkIfInsideScamIframe() {
+    if (window === window.top || !active || !blockOverlays) return false;
+    try {
+      if (document.querySelector(REAL_CAPTCHA_SELECTOR)) return false;
+      if (document.querySelector("video")) return false;
+      const bodyText = (document.body?.innerText || "").trim().toLowerCase();
+      if (!bodyText || bodyText.length > 1500) return false;
+      if (SCAM_OVERLAY_PHRASES.some((phrase) => bodyText.includes(phrase))) {
+        document.documentElement.style.setProperty("display", "none", "important");
+        try { window.parent.postMessage({ __mytoolsKillFrame: true }, "*"); } catch {}
+        queueBlocked(1);
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
   function sweepAdOverlays() {
     sweepScheduled = false;
     if (!active || !blockOverlays) return;
+    if (checkIfInsideScamIframe()) return;
     try {
       const vw = window.innerWidth || 1280;
       const vh = window.innerHeight || 720;
+      const hasPlayerBehind = Boolean(document.querySelector("video, #player, .video-link, #videq_iframe, .video-content"));
       let removed = 0;
-      const nodes = document.querySelectorAll("div, a, section, span, iframe, aside");
-      for (let i = 0; i < nodes.length && i < 800; i++) {
-        const el = nodes[i];
+      const seen = new Set();
+      const candidates = [];
+      for (const child of Array.from(document.documentElement?.children || [])) {
+        if (child !== document.head && child !== document.body && !seen.has(child)) {
+          seen.add(child);
+          candidates.push(child);
+        }
+      }
+      for (const child of Array.from(document.body?.children || [])) {
+        if (!seen.has(child)) {
+          seen.add(child);
+          candidates.push(child);
+        }
+      }
+      for (const node of document.querySelectorAll("div, a, section, span, iframe, aside, dialog")) {
+        if (!seen.has(node)) {
+          seen.add(node);
+          candidates.push(node);
+        }
+        if (candidates.length >= 900) break;
+      }
+
+      for (const el of candidates) {
         if (el.dataset && el.dataset.mytoolsSwept === "1") continue;
         const style = getComputedStyle(el);
         if (style.display === "none") continue;
         if (style.position !== "fixed" && style.position !== "absolute") continue;
         const rect = el.getBoundingClientRect();
-        if (rect.width < 120 || rect.height < 120) continue;
+        if (rect.width < 120 || rect.height < 50) continue;
 
-        if (isScamAdOverlay(el, style, rect, vw, vh)) {
+        if (isScamAdOverlay(el, style, rect, vw, vh, hasPlayerBehind)) {
           el.dataset.mytoolsSwept = "1";
           el.style.setProperty("pointer-events", "none", "important");
           el.style.setProperty("display", "none", "important");
@@ -190,8 +322,8 @@
       injectCosmeticCss();
       sweepAdOverlays();
       try {
-        const obs = new MutationObserver(() => scheduleSweep());
-        obs.observe(document.documentElement, { childList: true, subtree: true });
+        domObserver = new MutationObserver(() => scheduleSweep());
+        domObserver.observe(document.documentElement, { childList: true, subtree: true });
       } catch {}
     };
 
@@ -201,7 +333,13 @@
       startCleaning();
     }
 
-    setInterval(sweepAdOverlays, 1800);
+    sweepInterval = setInterval(() => {
+      if (!isContextAlive()) {
+        teardownOrphaned();
+        return;
+      }
+      sweepAdOverlays();
+    }, 1800);
   }
 
   init().catch(() => {});
