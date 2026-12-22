@@ -12,6 +12,8 @@ SOURCE_HD = ROOT / "assets" / "mytools-hd.png"
 SOURCE_ICO = ROOT / "assets" / "mytools.ico"
 OUT_ICO = ROOT / "desktop" / "mytools.ico"
 WEB_FAVICON = ROOT / "apps" / "web" / "public" / "favicon.ico"
+WEB_ICON_32 = ROOT / "apps" / "web" / "public" / "icon-32.png"
+WEB_ICON_48 = ROOT / "apps" / "web" / "public" / "icon-48.png"
 WEB_ICON_PNG = ROOT / "apps" / "web" / "public" / "icon-256.png"
 WEB_LOGO_PNG = ROOT / "apps" / "web" / "public" / "logo.png"
 
@@ -119,8 +121,11 @@ def main():
     _write_lossless_png_ico(SOURCE_ICO, desktop_frames)
 
     WEB_FAVICON.parent.mkdir(parents=True, exist_ok=True)
-    fav_frames = [_render_sized(cropped, s, fill_ratio=0.97) for s in [16, 24, 32, 48, 64]]
+    # Place 48px and 32px first so legacy/Chrome ICO parsers never pick 16px for taskbar icons
+    fav_frames = [_render_sized(cropped, s, fill_ratio=0.97) for s in [48, 32, 64, 24, 16]]
     _write_lossless_png_ico(WEB_FAVICON, fav_frames)
+    _render_sized(cropped, 32, fill_ratio=0.97).save(WEB_ICON_32, format="PNG", optimize=True)
+    _render_sized(cropped, 48, fill_ratio=0.97).save(WEB_ICON_48, format="PNG", optimize=True)
     desktop_frames[-1].save(WEB_ICON_PNG, format="PNG", optimize=True)
     _render_sized(cropped, 128, fill_ratio=0.96).save(WEB_LOGO_PNG, format="PNG", optimize=True)
 

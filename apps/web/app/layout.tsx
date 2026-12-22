@@ -29,11 +29,11 @@ export const metadata: Metadata = {
   description: "Studio lokal untuk mengolah foto, video, dokumen PDF, transkrip, dan riset data.",
   icons: {
     icon: [
-      { url: "/favicon.ico", sizes: "any" },
-      { url: "/icon-256.png", type: "image/png", sizes: "256x256" },
+      { url: "/icon-48.png?v=4", type: "image/png", sizes: "48x48" },
+      { url: "/icon-32.png?v=4", type: "image/png", sizes: "32x32" },
+      { url: "/icon-256.png?v=4", type: "image/png", sizes: "256x256" },
     ],
-    shortcut: "/favicon.ico",
-    apple: "/icon-256.png",
+    apple: "/icon-256.png?v=4",
   },
 };
 
