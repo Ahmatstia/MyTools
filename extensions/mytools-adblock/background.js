@@ -20,7 +20,8 @@ const AFFILIATE_HIJACK_DOMAINS = new Set([
   "s.shopee.co.id", "shope.ee", "shp.ee", "tracking.shopee.co.id", "ec.shopee.co.id",
   "c.lazada.co.id", "s.lazada.co.id", "tokopedia.link", "invol.co", "invle.co", "goeco.mobi",
 ]);
-const AFFILIATE_HIJACK_URL_RE = /(?:shopee\.co\.id\/(?:universal-link|opaanlp)|[?&](?:uls_trackid=|mmp_pid=|gads_t_sig=|aff_short_key=|utm_medium=affiliates))/i;
+const AFFILIATE_HIJACK_URL_RE = /(?:shopee\.co\.id\/(?:universal-link|opaanlp)|play\.google\.com\/store\/apps|[?&](?:uls_trackid=|mmp_pid=|gads_t_sig=|aff_short_key=|utm_medium=affiliates))/i;
+const ANDROID_INTENT_SCHEME_RE = /^(?:intent|market|shopee|shopeeid|lazada|tokopedia|blibli):\/\//i;
 const ECOMMERCE_HIJACK_BASES = new Set(["shopee.co.id", "lazada.co.id"]);
 const AD_PATH_RE = /(?:^|\/)(?:popunder|pop-?ads?|clicktrack|interstitial|adserver|pagead|smart\.php|afu\.php)(?:\/|\.|$|\?)/i;
 
@@ -497,8 +498,9 @@ async function evaluateAndKillPopupTab(tabId, url, openerId, title = "") {
   const destBase = baseDomain(destHost);
   const crossSite = Boolean(openerBase && destBase && openerBase !== destBase);
 
-  // Rule A: Known ad/popunder domain, hex domain, SmartLink URL, forced Shopee/affiliate hijack, or custom blocked domain -> ALWAYS KILL
+  // Rule A: Known ad/popunder domain, hex domain, SmartLink URL, Android intent/Shopee hijack, or custom blocked domain -> ALWAYS KILL
   const isKnownAdUrl =
+    (url && ANDROID_INTENT_SCHEME_RE.test(url)) ||
     (url && SMARTLINK_URL_RE.test(url)) ||
     (destHost && state.blockHexDomains && RANDOM_HEX_DOMAIN.test(destHost)) ||
     (destHost && POPUP_AD_PATTERNS.test(destHost)) ||
@@ -535,48 +537,48 @@ if (chrome.webNavigation?.onCreatedNavigationTarget) {
   });
 }
 
-// 2. Catch brand-new popup WINDOWS (e.g. window.open popunder windows!)
-chrome.windows.onCreated.addListener(async (win) => {
-  if (!win || win.type !== "popup" || typeof win.id !== "number") return;
-  const state = await getState();
-  if (!state.enabled || !state.blockPopups) return;
+// 2. Catch brand-new popup WINDOWS (guarded for Android Chromium browsers without chrome.windows)
+if (chrome.windows?.onCreated) {
+  chrome.windows.onCreated.addListener(async (win) => {
+    if (!win || win.type !== "popup" || typeof win.id !== "number") return;
+    const state = await getState();
+    if (!state.enabled || !state.blockPopups) return;
 
-  try {
-    // Check currently focused normal window's active tab to see if it's a trusted/whitelisted site
-    const normalTabs = await chrome.tabs.query({ active: true, windowType: "normal" });
-    const opener = normalTabs[0];
-    const openerHost = opener?.url && /^https?:/i.test(opener.url) ? new URL(opener.url).hostname.toLowerCase() : "";
-    const openerBase = baseDomain(openerHost);
-
-    if (!openerHost || openerHost === "127.0.0.1" || openerHost === "localhost" || domainMatchesList(openerHost, state.whitelist)) {
-      return;
-    }
-
-    // Brief peek at popup's initial tab URL so OAuth logins (accounts.google.com, etc.) are never killed
-    const popupTabs = await chrome.tabs.query({ windowId: win.id });
-    const popupUrl = popupTabs[0]?.pendingUrl || popupTabs[0]?.url || "";
-    let popupHost = "";
     try {
-      if (/^https?:/i.test(popupUrl)) popupHost = new URL(popupUrl).hostname.toLowerCase();
-    } catch {}
+      const normalTabs = await chrome.tabs.query({ active: true, windowType: "normal" });
+      const opener = normalTabs[0];
+      const openerHost = opener?.url && /^https?:/i.test(opener.url) ? new URL(opener.url).hostname.toLowerCase() : "";
+      const openerBase = baseDomain(openerHost);
 
-    if (popupHost && (TRUSTED_AUTH_DESTS.has(popupHost) || baseDomain(popupHost) === openerBase || domainMatchesList(popupHost, state.whitelist))) {
-      return;
-    }
-
-    const isKnownAd =
-      (popupUrl && SMARTLINK_URL_RE.test(popupUrl)) ||
-      (popupHost && (RANDOM_HEX_DOMAIN.test(popupHost) || POPUP_AD_PATTERNS.test(popupHost)));
-
-    if (isKnownAd || !TRUSTED_OPENER_BASES.has(openerBase)) {
-      await chrome.windows.remove(win.id).catch(() => {});
-      if (opener?.id >= 0) {
-        await incrementBlocked(opener.id, 1);
-        await refocusTab(opener.id);
+      if (!openerHost || openerHost === "127.0.0.1" || openerHost === "localhost" || domainMatchesList(openerHost, state.whitelist)) {
+        return;
       }
-    }
-  } catch {}
-});
+
+      const popupTabs = await chrome.tabs.query({ windowId: win.id });
+      const popupUrl = popupTabs[0]?.pendingUrl || popupTabs[0]?.url || "";
+      let popupHost = "";
+      try {
+        if (/^https?:/i.test(popupUrl)) popupHost = new URL(popupUrl).hostname.toLowerCase();
+      } catch {}
+
+      if (popupHost && (TRUSTED_AUTH_DESTS.has(popupHost) || baseDomain(popupHost) === openerBase || domainMatchesList(popupHost, state.whitelist))) {
+        return;
+      }
+
+      const isKnownAd =
+        (popupUrl && (SMARTLINK_URL_RE.test(popupUrl) || ANDROID_INTENT_SCHEME_RE.test(popupUrl))) ||
+        (popupHost && (RANDOM_HEX_DOMAIN.test(popupHost) || POPUP_AD_PATTERNS.test(popupHost)));
+
+      if (isKnownAd || !TRUSTED_OPENER_BASES.has(openerBase)) {
+        await chrome.windows.remove(win.id).catch(() => {});
+        if (opener?.id >= 0) {
+          await incrementBlocked(opener.id, 1);
+          await refocusTab(opener.id);
+        }
+      }
+    } catch {}
+  });
+}
 
 // 3. Catch tabs created via target=_blank or form submit
 chrome.tabs.onCreated.addListener(async (tab) => {
@@ -595,13 +597,24 @@ if (chrome.webNavigation?.onBeforeNavigate) {
   chrome.webNavigation.onBeforeNavigate.addListener(async (details) => {
     if (details.frameId !== 0 || typeof details.tabId !== "number") return;
     const url = details.url || "";
-    if (!/^https?:/i.test(url)) return;
+    const isIntent = ANDROID_INTENT_SCHEME_RE.test(url);
+    if (!isIntent && !/^https?:/i.test(url)) return;
 
     const state = await getState();
     if (!state.enabled || !state.blockPopups) return;
 
     const prev = lastGoodTabUrl.get(details.tabId);
     if (!prev || !prev.base || TRUSTED_OPENER_BASES.has(prev.base) || domainMatchesList(prev.host, state.whitelist)) {
+      return;
+    }
+
+    if (isIntent) {
+      const lastRestore = restoreCooldown.get(details.tabId) || 0;
+      if (Date.now() - lastRestore >= 1500) {
+        restoreCooldown.set(details.tabId, Date.now());
+        await incrementBlocked(details.tabId, 1);
+        await chrome.tabs.update(details.tabId, { url: prev.url }).catch(() => {});
+      }
       return;
     }
 

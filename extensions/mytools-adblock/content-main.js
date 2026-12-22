@@ -1,4 +1,4 @@
-/* MyTools AdBlock V2 — MAIN World Anti-Popunder, Iframe/Form Trap & Click-Hijack Shield */
+/* MyTools AdBlock V2.5 — MAIN World Anti-Popunder, Android App-Hijack (intent://), Touch & Click Shield */
 (() => {
   if (window.__mytoolsAdblockMainInstalled) return;
   window.__mytoolsAdblockMainInstalled = true;
@@ -8,8 +8,9 @@
 
   const RANDOM_HEX_HOST = /^[0-9a-f]{8,}\.[0-9a-f]{8,}\.[a-z]{2,6}$/i;
   const SMARTLINK_RE = /(?:\/(?:smart|afu|pop|popunder|jump|clicktrack)\.php\?|[?&](?:ymid=[0-9a-f-]{16,}|zoneid=\d+&|var_3=\d+_[A-Z]{2}_|clickid=[0-9a-f-]{12,}))/i;
-  const AFFILIATE_HIJACK_RE = /(?:^https?:\/\/(?:[a-z0-9-]+\.)?(?:s\.shopee\.co\.id|shope\.ee|shp\.ee|tracking\.shopee\.co\.id|c\.lazada\.co\.id|s\.lazada\.co\.id|tokopedia\.link|invol\.co|invle\.co|goeco\.mobi)(?:\/|$|\?)|shopee\.co\.id\/(?:universal-link|opaanlp)|[?&](?:uls_trackid=|mmp_pid=|gads_t_sig=|aff_short_key=|utm_medium=affiliates))/i;
-  const TRUSTED_LINK_HUBS = new Set(["x.com", "twitter.com", "google.com", "shopee.co.id", "lazada.co.id", "tokopedia.com", "whatsapp.com", "telegram.org", "127.0.0.1", "localhost"]);
+  const ANDROID_APP_HIJACK_RE = /^(?:intent|market|shopee|shopeeid|lazada|tokopedia|blibli|akulaku|bukalapak):\/\//i;
+  const AFFILIATE_HIJACK_RE = /(?:^https?:\/\/(?:[a-z0-9-]+\.)?(?:s\.shopee\.co\.id|shope\.ee|shp\.ee|tracking\.shopee\.co\.id|c\.lazada\.co\.id|s\.lazada\.co\.id|tokopedia\.link|invol\.co|invle\.co|goeco\.mobi|play\.google\.com\/store\/apps)(?:\/|$|\?)|shopee\.co\.id\/(?:universal-link|opaanlp)|[?&](?:uls_trackid=|mmp_pid=|gads_t_sig=|aff_short_key=|utm_medium=affiliates))/i;
+  const TRUSTED_LINK_HUBS = new Set(["x.com", "twitter.com", "google.com", "play.google.com", "shopee.co.id", "lazada.co.id", "tokopedia.com", "whatsapp.com", "telegram.org", "127.0.0.1", "localhost"]);
 
   function notifyBlocked(kind) {
     try {
@@ -53,14 +54,15 @@
 
   function isSuspiciousAdUrl(rawUrl) {
     if (!rawUrl) return false;
-    const s = String(rawUrl);
+    const s = String(rawUrl).trim();
     if (SMARTLINK_RE.test(s)) return true;
     const curBase = baseDomain(location.hostname);
     if (!TRUSTED_LINK_HUBS.has(curBase) && !TRUSTED_LINK_HUBS.has(location.hostname.toLowerCase())) {
+      if (ANDROID_APP_HIJACK_RE.test(s)) return true;
       if (AFFILIATE_HIJACK_RE.test(s)) return true;
       try {
         const destBase = baseDomain(new URL(s, location.href).hostname);
-        if (destBase === "shopee.co.id" && curBase !== "shopee.co.id") return true;
+        if ((destBase === "shopee.co.id" || destBase === "lazada.co.id") && curBase !== destBase) return true;
       } catch {}
     }
     try {
@@ -205,7 +207,16 @@
     const target = ev.target;
     const anchor = target && target.closest ? target.closest("a[href]") : null;
     if (!anchor) return;
-    const href = anchor.href || anchor.getAttribute("href") || "";
+    const rawAttr = anchor.getAttribute("href") || "";
+    const href = anchor.href || rawAttr;
+    if (ANDROID_APP_HIJACK_RE.test(rawAttr) || ANDROID_APP_HIJACK_RE.test(href)) {
+      if (isSuspiciousAdUrl(rawAttr) || isSuspiciousAdUrl(href)) {
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        notifyBlocked("android_intent_hijack");
+        return;
+      }
+    }
     if (!/^https?:/i.test(href)) return;
 
     const isBlank = (anchor.getAttribute("target") || "").toLowerCase() === "_blank";
@@ -224,6 +235,27 @@
 
   window.addEventListener("click", handleClickCapture, true);
   window.addEventListener("auxclick", handleClickCapture, true);
+  window.addEventListener("touchend", handleClickCapture, true);
+
+  // 6b. Defeat direct location.assign / location.replace hijacks to Shopee/Android intent:// schemes
+  try {
+    const origAssign = Location.prototype.assign;
+    Location.prototype.assign = function (url) {
+      if (shieldActive && blockPopups && isSuspiciousAdUrl(url)) {
+        notifyBlocked("location_hijack");
+        return;
+      }
+      return origAssign.apply(this, arguments);
+    };
+    const origReplace = Location.prototype.replace;
+    Location.prototype.replace = function (url) {
+      if (shieldActive && blockPopups && isSuspiciousAdUrl(url)) {
+        notifyBlocked("location_hijack");
+        return;
+      }
+      return origReplace.apply(this, arguments);
+    };
+  } catch {}
 
   // 7. Expose closed shadow roots of injected ad widgets so cosmetic cleaner can inspect scam text
   try {

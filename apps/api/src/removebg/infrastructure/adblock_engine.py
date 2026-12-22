@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import threading
 import time
+import zipfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -891,6 +893,43 @@ class AdBlockEngine:
             "output_path": str(out_path),
             "extension_path": str(target_dir),
         }
+
+    def build_extension_zip(self, ext_dir: Path | None = None) -> tuple[bytes, str]:
+        """Package the MV3 extension (with latest exported rules) into an Android/Desktop-ready .zip."""
+        target_dir = ext_dir or EXTENSION_DIR
+        manifest_path = target_dir / "manifest.json"
+        if not manifest_path.is_file():
+            raise ValueError("Folder ekstensi MyTools AdBlock tidak ditemukan.")
+        if ext_dir is None:
+            self.export_extension_rules(target_dir)
+        version = "2.5.0"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            version = str(manifest.get("version") or version)
+        except Exception:
+            pass
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for item in sorted(target_dir.rglob("*")):
+                if not item.is_file() or item.suffix == ".tmp" or item.name.startswith("."):
+                    continue
+                rel = item.relative_to(target_dir).as_posix()
+                zf.write(item, arcname=rel)
+        return buf.getvalue(), f"mytools-adblock-mobile-v{version}.zip"
+
+    def export_blocklist_text(self) -> str:
+        """Export curated built-in + user custom domains in AdGuard/NextDNS-compatible text format."""
+        self._ensure_loaded()
+        with self._lock:
+            domains = sorted((BUILTIN_AD_DOMAINS | AFFILIATE_HIJACK_DOMAINS | self._custom_block_set) - self._whitelist_set)
+        header = [
+            "! Title: MyTools AdBlock Custom & Popunder List",
+            f"! Updated: {time.strftime('%Y-%m-%d %H:%M:%S')}",
+            f"! Domains: {len(domains)}",
+            "!",
+        ]
+        return "\n".join(header + [f"||{d}^" for d in domains]) + "\n"
 
 
 adblock_engine = AdBlockEngine()

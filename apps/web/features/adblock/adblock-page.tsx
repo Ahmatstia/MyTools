@@ -13,6 +13,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Smartphone,
   X,
 } from "lucide-react";
 import { FormEvent, useCallback, useEffect, useState } from "react";
@@ -774,6 +775,50 @@ export default function AdBlockPage() {
                   </div>
                 </>
               )}
+            </section>
+
+            <section className="adblock-card">
+              <div className="adblock-card-head">
+                <div>
+                  <h2><Smartphone size={17} color="var(--accent)" />Pasang di HP Android (V2.5 Mobile-Ready)</h2>
+                  <p>
+                    Bawa seluruh proteksi <strong>MyTools AdBlock</strong> ke HP Android-mu — termasuk blokir 24.000+
+                    domain iklan, anti-popunder sentuh, <strong>anti-hijack buka aplikasi Shopee / Play Store (<code>intent://</code>)</strong>,
+                    dan penghapus overlay jebakan 24 jam tanpa perlu laptop menyala.
+                  </p>
+                </div>
+              </div>
+
+              <div style={{ display: "grid", gap: 8 }}>
+                <a
+                  className="primary-button"
+                  href={API + "/api/adblock/extension/download-zip"}
+                  download
+                >
+                  <ArrowDownToLine size={16} />
+                  Unduh Paket Ekstensi HP Android (.zip)
+                </a>
+                <a
+                  className="secondary-button"
+                  href={API + "/api/adblock/export-list"}
+                  download
+                >
+                  <ExternalLink size={15} />
+                  Ekspor Daftar Domain Blokir (.txt · NextDNS / AdGuard)
+                </a>
+              </div>
+
+              <div>
+                <strong style={{ display: "block", fontSize: 12, marginBottom: 6 }}>
+                  Cara Pasang di HP Android (1 menit):
+                </strong>
+                <ol className="adblock-steps">
+                  <li>Klik <strong>Unduh Paket Ekstensi HP Android (.zip)</strong> di atas lalu kirim file <code>.zip</code>-nya ke HP (via kabel USB, WhatsApp, atau Google Drive).</li>
+                  <li>Install <strong>Mises Browser</strong> atau <strong>Lemur Browser</strong> di Play Store <em>(Chrome bawaan Android belum mendukung ekstensi)</em>.</li>
+                  <li>Buka menu <strong>Extensions</strong> di browser tersebut → aktifkan <strong>Developer mode</strong> → pilih <strong>+ (from .zip/.crx)</strong> → pilih file <code>.zip</code> tadi.</li>
+                  <li><em>Bonus proteksi seluruh HP &amp; Chrome bawaan:</em> buka <strong>Pengaturan HP → Koneksi → DNS Pribadi (Private DNS)</strong> lalu isi <code>dns.adguard-dns.com</code>.</li>
+                </ol>
+              </div>
             </section>
           </div>
         </div>

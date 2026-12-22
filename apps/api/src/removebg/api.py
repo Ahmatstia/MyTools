@@ -1422,6 +1422,37 @@ def export_adblock_extension():
         raise HTTPException(500, f"Gagal mengekspor aturan ekstensi: {error}") from error
 
 
+@app.get("/api/adblock/extension/download-zip")
+async def download_adblock_extension_zip():
+    try:
+        zip_bytes, filename = await run_in_threadpool(adblock_engine.build_extension_zip)
+    except ValueError as error:
+        raise HTTPException(404, str(error)) from error
+    except Exception as error:
+        raise HTTPException(500, f"Gagal membuat paket ZIP ekstensi: {error}") from error
+    return Response(
+        zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.get("/api/adblock/export-list")
+def export_adblock_domain_list():
+    text = adblock_engine.export_blocklist_text()
+    return Response(
+        text,
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="mytools-adblock-domains.txt"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @app.post("/api/adblock/browser")
 def create_safe_browser(url: str = Form(...)):
     from removebg.infrastructure.youtube_video import platform_url

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "MyTools AdBlock & Video Shield",
-  "version": "2.4.0",
-  "description": "Blokir iklan, popunder, jendela/tab liar, SmartLink, dan overlay penipuan di situs video — terhubung langsung dengan MyTools.",
+  "version": "2.5.0",
+  "description": "Blokir iklan, popunder, tab liar, SmartLink, hijack aplikasi Shopee/Play Store (Desktop & HP Android), dan overlay penipuan — terhubung langsung dengan MyTools.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",

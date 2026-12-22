@@ -1,7 +1,8 @@
 * { box-sizing: border-box; }
 body {
   margin: 0;
-  width: 360px;
+  width: min(360px, 100vw);
+  min-width: 310px;
   background: #0d1417;
   color: #e6f2ef;
   font-family: "Segoe UI", system-ui, -apple-system, sans-serif;

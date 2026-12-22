@@ -134,7 +134,7 @@ def test_chrome_extension_bundle_structure_and_manifest_integrity():
     assert manifest_path.is_file()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
-    assert manifest["version"] == "2.4.0"
+    assert manifest["version"] == "2.5.0"
     assert "webRequest" in manifest["permissions"]
     assert manifest["background"]["service_worker"] == "background.js"
 
@@ -227,3 +227,16 @@ def test_adblock_api_endpoints_enforce_token_and_work_end_to_end(tmp_path, monke
     # Malformed extension origin or external website origin is rejected
     assert client.get("/api/health", headers={"Origin": "chrome-extension://invalid"}).status_code == 403
     assert client.get("/api/health", headers={"Origin": "https://evil.example"}).status_code == 403
+
+    # Export mobile ZIP package & plain text blocklist
+    import io, zipfile
+    zip_resp = client.get("/api/adblock/extension/download-zip")
+    assert zip_resp.status_code == 200
+    assert zip_resp.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(zip_resp.content)) as zf:
+        names = set(zf.namelist())
+        assert {"manifest.json", "background.js", "content-main.js", "content-cleaner.js", "rules/ad-rules.json"} <= names
+
+    list_resp = client.get("/api/adblock/export-list")
+    assert list_resp.status_code == 200
+    assert "||spam-pop.example^" in list_resp.text
