@@ -134,6 +134,8 @@ def test_chrome_extension_bundle_structure_and_manifest_integrity():
     assert manifest_path.is_file()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["manifest_version"] == 3
+    assert manifest["version"] == "2.4.0"
+    assert "webRequest" in manifest["permissions"]
     assert manifest["background"]["service_worker"] == "background.js"
 
     for rel in (
@@ -185,3 +187,43 @@ def test_adblock_api_endpoints_enforce_token_and_work_end_to_end(tmp_path, monke
     assert updated.status_code == 200
     assert "spam-pop.example" in updated.json()["custom_block"]
     assert normalize_domain("https://WWW.Test.Example/path") == "test.example"
+
+    # Auto-sync config update & clamping (1..30 days)
+    synced_cfg = client.post(
+        "/api/adblock/config",
+        json={"auto_sync": False, "auto_sync_interval_days": 99},
+        headers=headers,
+    )
+    assert synced_cfg.status_code == 200
+    assert synced_cfg.json()["auto_sync"] is False
+    assert synced_cfg.json()["auto_sync_interval_days"] == 30
+    assert isolated.is_auto_sync_due() is False
+
+    # Scoped Chrome extension origin bridge: allowed only for valid 32-char a-p IDs on safe routes with token
+    valid_ext_origin = "chrome-extension://" + ("a" * 32)
+    ext_ok = client.post(
+        "/api/adblock/config",
+        json={"add_block": "ext-sync.example"},
+        headers={**headers, "Origin": valid_ext_origin},
+    )
+    assert ext_ok.status_code == 200
+    assert "ext-sync.example" in ext_ok.json()["custom_block"]
+
+    # Extension origin without token is still rejected
+    ext_no_tok = client.post(
+        "/api/adblock/config",
+        json={"add_block": "no-token.example"},
+        headers={"Origin": valid_ext_origin},
+    )
+    assert ext_no_tok.status_code == 403
+
+    # Extension origin cannot hit destructive DELETE routes
+    ext_del = client.delete(
+        "/api/shopee/session",
+        headers={**headers, "Origin": valid_ext_origin},
+    )
+    assert ext_del.status_code == 403
+
+    # Malformed extension origin or external website origin is rejected
+    assert client.get("/api/health", headers={"Origin": "chrome-extension://invalid"}).status_code == 403
+    assert client.get("/api/health", headers={"Origin": "https://evil.example"}).status_code == 403

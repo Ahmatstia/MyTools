@@ -612,3 +612,123 @@ def test_universal_fallback_uses_static_candidate_and_forwards_referer(tmp_path,
     assert downloaded == tmp_path / "video.mp4"
     assert title == "Clean Embed Video"
     assert len(calls) == 2
+
+
+def test_batch_download_job_runs_mixed_platforms_and_handles_partial_failures(tmp_path, monkeypatch):
+    import time
+    from fastapi.testclient import TestClient
+    from removebg import api
+
+    monkeypatch.setattr(api, "OUTPUTS", tmp_path)
+    monkeypatch.setattr(api, "JOB_STORE", tmp_path / "jobs.json")
+    monkeypatch.setattr(api, "jobs", {})
+
+    def fake_run_video_download(url, platform, quality, name, progress, cancel, **_kwargs):
+        if "broken" in url:
+            raise ValueError("Tautan gagal diambil")
+        out_dir = tmp_path / f"dl-{platform.lower().replace('/', '-')}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / f"{platform.lower().replace('/', '-')}.mp4"
+        out_file.write_bytes(b"video-bytes-" + platform.encode())
+        return {"path": str(out_file), "title": f"Judul {platform}", "size": out_file.stat().st_size}
+
+    monkeypatch.setattr(api, "run_video_download", fake_run_video_download)
+
+    client = TestClient(api.app, base_url="http://127.0.0.1:7860")
+    token = client.get("/api/session-token").json()["token"]
+    headers = {"X-MyTools-Token": token}
+
+    # Reject invalid batch payload (non-http URL)
+    bad_resp = client.post(
+        "/api/jobs",
+        data={"payload": json.dumps({"kind": "download", "urls": ["file:///etc/passwd"]})},
+        headers=headers,
+    )
+    assert bad_resp.status_code == 400
+
+    # Reject oversized batch (>20 URLs)
+    too_many = client.post(
+        "/api/jobs",
+        data={"payload": json.dumps({"kind": "download", "urls": [f"https://example.org/v/{i}" for i in range(21)]})},
+        headers=headers,
+    )
+    assert too_many.status_code == 400
+
+    # Valid batch with 2 good URLs (YouTube + Link umum) and 1 failing URL -> partial completion
+    resp = client.post(
+        "/api/jobs",
+        data={
+            "payload": json.dumps({
+                "kind": "download",
+                "quality": "Terbaik",
+                "urls": [
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "https://embed.example.org/e/clean123",
+                    "https://embed.example.org/e/broken999",
+                ],
+            })
+        },
+        headers=headers,
+    )
+    assert resp.status_code == 200
+    job_id = resp.json()["id"]
+
+    snapshot = None
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        snapshot = client.get(f"/api/jobs/{job_id}").json()
+        if snapshot["state"] not in {"queued", "running"}:
+            break
+        time.sleep(0.05)
+
+    assert snapshot["state"] == "partial"
+    assert snapshot["result"]["batch"] is True
+    assert snapshot["result"]["total"] == 3
+    assert snapshot["result"]["succeeded"] == 2
+    items = snapshot["result"]["items"]
+    assert items[0]["platform"] == "YouTube" and items[0]["status"] == "completed"
+    assert items[1]["platform"] == "Link umum" and items[1]["status"] == "completed"
+    assert items[2]["status"] == "failed" and "Tautan gagal diambil" in items[2]["error"]
+    assert "item_1_result" in snapshot["result"]["files"]
+    assert "item_2_result" in snapshot["result"]["files"]
+
+
+def test_ytdlp_status_and_update_endpoints(monkeypatch):
+    from fastapi.testclient import TestClient
+    from removebg import api
+    from removebg.infrastructure import ytdlp_updater
+
+    monkeypatch.setattr(ytdlp_updater, "get_installed_version", lambda: "2026.01.01")
+    monkeypatch.setattr(ytdlp_updater, "_fetch_latest_version_from_pypi", lambda: "2026.12.22")
+    ytdlp_updater._state.update(latest_version=None, last_checked_ts=0.0, restart_recommended=False, last_error=None)
+
+    client = TestClient(api.app, base_url="http://127.0.0.1:7860")
+    token = client.get("/api/session-token").json()["token"]
+
+    # Local status check
+    st = client.get("/api/system/ytdlp?check=1&force=1")
+    assert st.status_code == 200
+    body = st.json()
+    assert body["installed_version"] == "2026.01.01"
+    assert body["latest_version"] == "2026.12.22"
+    assert body["update_available"] is True
+
+    # Unauthenticated POST update must be rejected
+    assert client.post("/api/system/ytdlp/update").status_code == 403
+
+    # Mocked pip upgrade succeeds
+    class DummyProc:
+        returncode = 0
+        stdout = "Successfully installed yt-dlp-2026.12.22"
+        stderr = ""
+
+    versions = iter(["2026.01.01", "2026.12.22", "2026.12.22"])
+    monkeypatch.setattr(ytdlp_updater, "get_installed_version", lambda: next(versions, "2026.12.22"))
+    monkeypatch.setattr(ytdlp_updater.subprocess, "run", lambda *a, **k: DummyProc())
+
+    upd = client.post("/api/system/ytdlp/update", headers={"X-MyTools-Token": token})
+    assert upd.status_code == 200
+    upd_body = upd.json()
+    assert upd_body["upgraded"] is True
+    assert upd_body["installed_version"] == "2026.12.22"
+    assert upd_body["restart_recommended"] is True

@@ -298,6 +298,56 @@
   color: var(--accent-dark);
 }
 
+.adblock-autosync-box {
+  padding: 12px 14px;
+  border: 1px solid #c9e6de;
+  border-radius: 12px;
+  background: #f4fbf8;
+  display: grid;
+  gap: 10px;
+}
+
+.adblock-autosync-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+}
+
+.adblock-autosync-toggle strong {
+  display: block;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.adblock-autosync-toggle small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+
+.adblock-autosync-toggle input {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.adblock-autosync-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed #c9e6de;
+  font-size: 12px;
+  color: #2f4b45;
+  font-weight: 600;
+}
+
 .adblock-chip-list {
   display: flex;
   flex-wrap: wrap;

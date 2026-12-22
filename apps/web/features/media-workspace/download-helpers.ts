@@ -84,3 +84,44 @@ export function formatCandidateLabel(candidate: MediaCandidate, meta?: Candidate
   if (host) parts.push(host);
   return parts.join(" · ");
 }
+
+export type ParsedBatchUrl = {
+  url: string;
+  platform: DownloadPlatform;
+};
+
+export type BatchParseSummary = {
+  valid: ParsedBatchUrl[];
+  invalid: string[];
+  duplicates: number;
+  byPlatform: Partial<Record<DownloadPlatform, number>>;
+};
+
+export const MAX_DOWNLOAD_BATCH = 20;
+
+export function parseBatchDownloadUrls(rawText: string): BatchParseSummary {
+  const valid: ParsedBatchUrl[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+  const byPlatform: Partial<Record<DownloadPlatform, number>> = {};
+  let duplicates = 0;
+
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const platform = detectPlatformFromUrl(line);
+    if (!platform) {
+      invalid.push(line);
+      continue;
+    }
+    if (seen.has(line)) {
+      duplicates++;
+      continue;
+    }
+    seen.add(line);
+    valid.push({ url: line, platform });
+    byPlatform[platform] = (byPlatform[platform] ?? 0) + 1;
+  }
+
+  return { valid, invalid, duplicates, byPlatform };
+}

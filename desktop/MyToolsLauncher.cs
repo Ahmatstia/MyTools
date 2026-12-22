@@ -40,7 +40,7 @@ namespace MyToolsDesktop
 
                 if (!createdNew)
                 {
-                    // Instance sudah berjalan: langsung buka/fokuskan jendela MyTools.
+                    // Instance sudah berjalan di System Tray: langsung buka/fokuskan jendela MyTools.
                     if (IsServerReady(healthUrl))
                     {
                         LaunchAppWindow(rootDir, baseUrl);
@@ -48,7 +48,7 @@ namespace MyToolsDesktop
                     else
                     {
                         MessageBox.Show(
-                            "MyTools sedang dalam proses mulai. Tunggu beberapa detik.",
+                            "MyTools sedang dalam proses mulai di System Tray. Tunggu beberapa detik.",
                             "MyTools",
                             MessageBoxButtons.OK,
                             MessageBoxIcon.Information
@@ -135,7 +135,7 @@ namespace MyToolsDesktop
             return null;
         }
 
-        internal static Process LaunchAppWindow(string rootDir, string baseUrl)
+        internal static Process LaunchAppWindow(string rootDir, string targetUrl)
         {
             string browser = FindBrowserExecutable();
             if (browser == null)
@@ -154,7 +154,7 @@ namespace MyToolsDesktop
 
             string args = string.Format(
                 "--app=\"{0}\" --user-data-dir=\"{1}\" --no-first-run --no-default-browser-check --disable-background-mode --window-size=1360,860",
-                baseUrl,
+                targetUrl,
                 profileDir
             );
 
@@ -251,8 +251,11 @@ namespace MyToolsDesktop
         private readonly int _port;
         private readonly string _baseUrl;
         private readonly string _healthUrl;
+        private readonly string _trayPrefPath;
         private readonly Icon _appIcon;
         private readonly NotifyIcon _trayIcon;
+        private readonly ToolStripMenuItem _statusMenuItem;
+        private readonly ToolStripMenuItem _keepInTrayMenuItem;
         private readonly SynchronizationContext _uiContext;
 
         private SplashForm _splash;
@@ -260,6 +263,8 @@ namespace MyToolsDesktop
         private Process _browserProcess;
         private System.Threading.Timer _watchdogTimer;
         private bool _startedBackendByUs;
+        private bool _keepInTray;
+        private bool _shownTrayBalloon;
         private bool _shuttingDown;
         private int _restartingBackend;
 
@@ -269,6 +274,8 @@ namespace MyToolsDesktop
             _port = port;
             _baseUrl = baseUrl;
             _healthUrl = healthUrl;
+            _trayPrefPath = Path.Combine(_rootDir, "data", "desktop-tray.conf");
+            _keepInTray = LoadKeepInTrayPreference();
             _uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
 
             string iconPath = Path.Combine(_rootDir, "desktop", "mytools.ico");
@@ -282,25 +289,107 @@ namespace MyToolsDesktop
             }
 
             var menu = new ContextMenuStrip();
-            menu.Items.Add("Buka Jendela MyTools", null, (s, e) => OpenOrFocusWindow());
-            menu.Items.Add("Buka Folder Output", null, (s, e) => OpenOutputsFolder());
-            menu.Items.Add("Restart Server Lokal", null, (s, e) => RestartBackendAsync());
+
+            _statusMenuItem = new ToolStripMenuItem("Status: Memulai server lokal…")
+            {
+                Enabled = false
+            };
+            menu.Items.Add(_statusMenuItem);
             menu.Items.Add(new ToolStripSeparator());
+
+            var openMainItem = new ToolStripMenuItem("Buka Jendela MyTools", null, (s, e) => OpenUrl(_baseUrl));
+            openMainItem.Font = new Font(openMainItem.Font, FontStyle.Bold);
+            menu.Items.Add(openMainItem);
+            menu.Items.Add("Unduh Media", null, (s, e) => OpenUrl(_baseUrl + "unduh-media/"));
+            menu.Items.Add("AdBlock & Browser Aman", null, (s, e) => OpenUrl(_baseUrl + "adblock/"));
+
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Buka Folder Output", null, (s, e) => OpenOutputsFolder());
+            menu.Items.Add("Lihat Log Backend", null, (s, e) => OpenBackendLog());
+            menu.Items.Add("Restart Server Lokal", null, (s, e) => RestartBackendAsync());
+
+            menu.Items.Add(new ToolStripSeparator());
+            _keepInTrayMenuItem = new ToolStripMenuItem("Tetap aktif di System Tray saat jendela ditutup")
+            {
+                CheckOnClick = true,
+                Checked = _keepInTray
+            };
+            _keepInTrayMenuItem.CheckedChanged += (s, e) =>
+            {
+                _keepInTray = _keepInTrayMenuItem.Checked;
+                SaveKeepInTrayPreference(_keepInTray);
+            };
+            menu.Items.Add(_keepInTrayMenuItem);
             menu.Items.Add("Keluar MyTools", null, (s, e) => ShutdownAndExit());
 
             _trayIcon = new NotifyIcon
             {
                 Icon = _appIcon,
-                Text = "MyTools — Studio Lokal",
+                Text = "MyTools — Memulai server…",
                 ContextMenuStrip = menu,
                 Visible = true
             };
-            _trayIcon.DoubleClick += (s, e) => OpenOrFocusWindow();
+            _trayIcon.DoubleClick += (s, e) => OpenUrl(_baseUrl);
 
             _splash = new SplashForm(_appIcon);
             _splash.Show();
 
             ThreadPool.QueueUserWorkItem(_ => StartUpSequence());
+        }
+
+        private bool LoadKeepInTrayPreference()
+        {
+            try
+            {
+                if (File.Exists(_trayPrefPath))
+                {
+                    string val = File.ReadAllText(_trayPrefPath).Trim().ToLowerInvariant();
+                    if (val == "0" || val == "false") return false;
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        private void SaveKeepInTrayPreference(bool keep)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_trayPrefPath));
+                File.WriteAllText(_trayPrefPath, keep ? "1" : "0");
+            }
+            catch { }
+        }
+
+        private void UpdateTrayStatus(bool online, string detail)
+        {
+            if (_shuttingDown) return;
+            _uiContext.Post(_ =>
+            {
+                if (_shuttingDown) return;
+                string prefix = online ? "● " : "○ ";
+                _statusMenuItem.Text = prefix + detail;
+                string tip = "MyTools — " + (online ? ("Aktif (127.0.0.1:" + _port + ")") : detail);
+                if (tip.Length > 63) tip = tip.Substring(0, 63);
+                try { _trayIcon.Text = tip; } catch { }
+            }, null);
+        }
+
+        private void ShowBalloon(string title, string message, ToolTipIcon icon)
+        {
+            if (_shuttingDown) return;
+            _uiContext.Post(_ =>
+            {
+                if (_shuttingDown) return;
+                try
+                {
+                    _trayIcon.BalloonTipTitle = title;
+                    _trayIcon.BalloonTipText = message;
+                    _trayIcon.BalloonTipIcon = icon;
+                    _trayIcon.ShowBalloonTip(2800);
+                }
+                catch { }
+            }, null);
         }
 
         private void StartUpSequence()
@@ -320,6 +409,7 @@ namespace MyToolsDesktop
                 if (!Program.IsServerReady(_healthUrl))
                 {
                     _splash.SetStatus("Menyalakan backend Python lokal…");
+                    UpdateTrayStatus(false, "Menyalakan backend Python…");
                     if (!StartBackend())
                     {
                         FailAndExit(
@@ -342,7 +432,7 @@ namespace MyToolsDesktop
                         {
                             FailAndExit(
                                 "Backend berhenti sebelum siap (exit code " + _backendProcess.ExitCode + ").\n" +
-                                "Periksa log di data\\app.log untuk detail."
+                                "Periksa log di data\\desktop-backend.log atau data\\app.log untuk detail."
                             );
                             return;
                         }
@@ -353,12 +443,13 @@ namespace MyToolsDesktop
                     {
                         FailAndExit(
                             "Backend tidak merespons di port " + _port + ".\n" +
-                            "Periksa data\\app.log atau pastikan port tidak dipakai aplikasi lain."
+                            "Periksa data\\desktop-backend.log atau pastikan port tidak dipakai aplikasi lain."
                         );
                         return;
                     }
                 }
 
+                UpdateTrayStatus(true, "Server Aktif (127.0.0.1:" + _port + ")");
                 _splash.SetStatus("Membuka jendela MyTools…");
                 _uiContext.Post(_ => LaunchMainWindow(), null);
             }
@@ -426,7 +517,12 @@ namespace MyToolsDesktop
             _watchdogTimer = new System.Threading.Timer(_ =>
             {
                 if (_shuttingDown) return;
-                if (Program.IsServerReady(_healthUrl)) return;
+                if (Program.IsServerReady(_healthUrl))
+                {
+                    UpdateTrayStatus(true, "Server Aktif (127.0.0.1:" + _port + ")");
+                    return;
+                }
+                UpdateTrayStatus(false, "Memulihkan server lokal…");
                 if (Interlocked.Exchange(ref _restartingBackend, 1) == 1) return;
                 try
                 {
@@ -452,9 +548,25 @@ namespace MyToolsDesktop
                 if (Interlocked.Exchange(ref _restartingBackend, 1) == 1) return;
                 try
                 {
+                    UpdateTrayStatus(false, "Memulai ulang server…");
                     StopBackendTree();
                     _startedBackendByUs = false;
-                    StartBackend();
+                    if (StartBackend())
+                    {
+                        for (int i = 0; i < 80; i++)
+                        {
+                            if (_shuttingDown) return;
+                            if (Program.IsServerReady(_healthUrl))
+                            {
+                                UpdateTrayStatus(true, "Server Aktif (127.0.0.1:" + _port + ")");
+                                ShowBalloon("MyTools", "Server lokal berhasil dimulai ulang dan siap digunakan.", ToolTipIcon.Info);
+                                return;
+                            }
+                            Thread.Sleep(250);
+                        }
+                    }
+                    UpdateTrayStatus(false, "Server gagal dimulai ulang");
+                    ShowBalloon("MyTools", "Gagal memulai ulang server lokal. Cek data\\desktop-backend.log.", ToolTipIcon.Warning);
                 }
                 catch { }
                 finally
@@ -473,21 +585,44 @@ namespace MyToolsDesktop
                 _splash = null;
             }
 
-            _browserProcess = Program.LaunchAppWindow(_rootDir, _baseUrl);
-            if (_browserProcess == null)
+            StartWatchdog();
+            AttachBrowserProcess(Program.LaunchAppWindow(_rootDir, _baseUrl));
+        }
+
+        private void AttachBrowserProcess(Process proc)
+        {
+            if (proc == null)
             {
-                ShutdownAndExit();
+                if (!_keepInTray) ShutdownAndExit();
                 return;
             }
 
-            StartWatchdog();
-
+            _browserProcess = proc;
             try
             {
-                _browserProcess.EnableRaisingEvents = true;
-                _browserProcess.Exited += (s, e) =>
+                proc.EnableRaisingEvents = true;
+                proc.Exited += (s, e) =>
                 {
-                    _uiContext.Post(_ => ShutdownAndExit(), null);
+                    _uiContext.Post(_ =>
+                    {
+                        if (_shuttingDown) return;
+                        if (_keepInTray)
+                        {
+                            if (!_shownTrayBalloon)
+                            {
+                                _shownTrayBalloon = true;
+                                ShowBalloon(
+                                    "MyTools aktif di System Tray",
+                                    "Server tetap berjalan untuk ekstensi Chrome & buka cepat. Klik ganda ikon atau klik kanan → Keluar.",
+                                    ToolTipIcon.Info
+                                );
+                            }
+                        }
+                        else
+                        {
+                            ShutdownAndExit();
+                        }
+                    }, null);
                 };
             }
             catch
@@ -496,10 +631,10 @@ namespace MyToolsDesktop
             }
         }
 
-        private void OpenOrFocusWindow()
+        private void OpenUrl(string targetUrl)
         {
             if (_shuttingDown) return;
-            Program.LaunchAppWindow(_rootDir, _baseUrl);
+            AttachBrowserProcess(Program.LaunchAppWindow(_rootDir, targetUrl));
         }
 
         private void OpenOutputsFolder()
@@ -507,6 +642,23 @@ namespace MyToolsDesktop
             string outputsDir = Path.Combine(_rootDir, "data", "outputs");
             Directory.CreateDirectory(outputsDir);
             Process.Start("explorer.exe", outputsDir);
+        }
+
+        private void OpenBackendLog()
+        {
+            string logPath = Path.Combine(_rootDir, "data", "desktop-backend.log");
+            if (!File.Exists(logPath))
+            {
+                logPath = Path.Combine(_rootDir, "data", "app.log");
+            }
+            if (File.Exists(logPath))
+            {
+                Process.Start("notepad.exe", logPath);
+            }
+            else
+            {
+                MessageBox.Show("Belum ada file log backend.", "MyTools", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
         }
 
         private void FailAndExit(string message)

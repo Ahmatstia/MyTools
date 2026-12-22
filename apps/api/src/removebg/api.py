@@ -12,6 +12,7 @@ import time
 import uuid
 import webbrowser
 from pathlib import Path
+from urllib.parse import urlparse
 
 import torch
 import uvicorn
@@ -37,7 +38,8 @@ from removebg.config import OUTPUTS, PORT, ROOT, prepare_dirs
 from removebg.domain import Cancelled
 from removebg.infrastructure.media import inspect_video, read_photo
 from removebg.infrastructure.adblock_engine import adblock_engine
-from removebg.infrastructure.browser_capture import run_browser_capture, run_safe_browser
+from removebg.infrastructure.browser_capture import run_browser_capture, run_safe_browser, sanitize_download_headers
+from removebg.infrastructure import ytdlp_updater
 from removebg.modules.decision_support.presentation.router import router as decision_support_router
 
 logger = logging.getLogger(__name__)
@@ -45,6 +47,7 @@ WEB_OUT = ROOT / "apps" / "web" / "out"
 UPLOAD_DIR = OUTPUTS / "uploads"
 MAX_UPLOAD_BYTES = 20 * 1024**3
 MAX_VIDEO_BATCH = 10
+MAX_DOWNLOAD_BATCH = 20
 UPLOAD_TYPES = {
     "subtitle": {".mp4", ".mov", ".mkv", ".avi", ".webm"},
     "presentation": {".webm"},
@@ -73,6 +76,14 @@ app = FastAPI(title="RemoveBG Local API", docs_url=None, redoc_url=None)
 app.include_router(decision_support_router)
 SESSION_TOKEN = secrets.token_urlsafe(32)
 DEV_ORIGINS = {"http://127.0.0.1:3000", "http://localhost:3000"}
+EXTENSION_ORIGIN_RE = re.compile(r"^chrome-extension://[a-p]{32}$")
+EXTENSION_ALLOWED_PATHS = {
+    "/api/health",
+    "/api/session-token",
+    "/api/jobs",
+    "/api/adblock/config",
+    "/api/adblock/extension/export",
+}
 
 
 @app.middleware("http")
@@ -81,7 +92,13 @@ async def protect_local_api(request: Request, call_next):
     if not re.fullmatch(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]{1,5})?", host):
         return JSONResponse({"detail": "Host lokal tidak valid."}, status_code=403)
     origin = request.headers.get("origin")
-    if origin and origin not in DEV_ORIGINS and origin != f"{request.url.scheme}://{host}":
+    is_allowed_extension = bool(
+        origin
+        and EXTENSION_ORIGIN_RE.fullmatch(origin)
+        and request.method in {"GET", "POST", "OPTIONS"}
+        and (request.url.path in EXTENSION_ALLOWED_PATHS or request.url.path.startswith("/api/jobs/"))
+    )
+    if origin and origin not in DEV_ORIGINS and origin != f"{request.url.scheme}://{host}" and not is_allowed_extension:
         return JSONResponse({"detail": "Asal permintaan tidak diizinkan."}, status_code=403)
     if request.url.path.startswith("/api/") and request.method not in {"GET", "HEAD", "OPTIONS"}:
         token = request.headers.get("x-mytools-token", "").encode()
@@ -98,6 +115,7 @@ def session_token():
 app.add_middleware(
     CORSMiddleware,
     allow_origins=sorted(DEV_ORIGINS),
+    allow_origin_regex=r"^chrome-extension://[a-p]{32}$",
     allow_methods=["*"],
     allow_headers=["Content-Type", "X-MyTools-Token"],
 )
@@ -425,6 +443,106 @@ def register_file(job, key, path, filename, inline=False):
     return {"url": f"/api/jobs/{job['id']}/files/{key}", "filename": filename}
 
 
+def _detect_download_platform(url: str, requested: str | None = None) -> str:
+    valid = {"YouTube", "Instagram", "TikTok", "Twitter/X", "Link umum"}
+    if requested in valid:
+        return requested
+    host = (urlparse(str(url or "").strip()).hostname or "").lower().removeprefix("www.")
+    if host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com"):
+        return "YouTube"
+    if host == "instagram.com" or host.endswith(".instagram.com"):
+        return "Instagram"
+    if host == "tiktok.com" or host.endswith(".tiktok.com"):
+        return "TikTok"
+    if host in {"twitter.com", "x.com"} or host.endswith((".twitter.com", ".x.com")):
+        return "Twitter/X"
+    return "Link umum"
+
+
+def _execute_single_download(job, payload: dict, progress, cancel, key_prefix: str = ""):
+    url = str(payload.get("url", "")).strip()
+    platform = _detect_download_platform(url, payload.get("platform"))
+    result_key = f"{key_prefix}result"
+    if platform == "TikTok" and "/photo/" in url.lower():
+        result = run_tiktok_photo_download(url, payload.get("name", ""), progress, cancel)
+        files = {
+            f"{key_prefix}image_{index}": register_file(job, f"{key_prefix}image_{index}", image["path"], image["filename"], inline=True)
+            for index, image in enumerate(result["images"], 1)
+        }
+        return files, {"title": result["title"], "images": len(result["images"])}
+    if platform == "TikTok":
+        result = run_tiktok_video_download(url, payload.get("name", ""), progress, cancel)
+        files = {result_key: register_file(job, result_key, result["path"], Path(result["path"]).name, inline=True)}
+        return files, {"title": result["title"], "size": result["size"]}
+    if platform == "Instagram" and "/p/" in url.lower():
+        photo_error = None
+        try:
+            result = run_instagram_photo_download(url, payload.get("name", ""), progress, cancel)
+        except Cancelled:
+            raise
+        except Exception as error:
+            photo_error = error
+            result = None
+        if result:
+            files = {
+                f"{key_prefix}image_{index}": register_file(job, f"{key_prefix}image_{index}", image["path"], image["filename"], inline=True)
+                for index, image in enumerate(result["images"], 1)
+            }
+            return files, {
+                "title": result["title"],
+                "images": len(result["images"]),
+                "notice": result.get("notice"),
+            }
+        try:
+            result = run_video_download(
+                url, platform, payload.get("quality", "Terbaik"), payload.get("name", ""), progress, cancel,
+            )
+        except Exception as video_error:
+            if photo_error:
+                photo_message = str(photo_error).lower()
+                if "no video" in str(video_error).lower() and any(
+                    text in photo_message for text in ("login", "tanpa login", "akses publik")
+                ):
+                    raise ValueError(
+                        "Instagram tidak membuka foto posting ini melalui akses publik tanpa login. "
+                        "Jalur video tidak berlaku karena posting tersebut tidak berisi video."
+                    ) from video_error
+                raise ValueError(f"Gagal mengambil media Instagram. Foto: {photo_error} Video: {video_error}") from video_error
+            raise
+        files = {result_key: register_file(job, result_key, result["path"], Path(result["path"]).name, inline=True)}
+        return files, {"title": result["title"], "size": result["size"]}
+
+    captured_headers = sanitize_download_headers(payload.get("http_headers")) or None
+    title_hint = None
+    capture_blocked_ads = 0
+    capture_id = str(payload.get("capture_id") or "").strip()
+    if platform == "Link umum" and capture_id:
+        cap = media_captures.get(capture_id) or safe_browsers.get(capture_id)
+        if cap:
+            cap_hdrs = (cap.get("candidate_headers") or {}).get(url)
+            if cap_hdrs:
+                captured_headers = cap_hdrs
+            title_hint = cap.get("page_title") or None
+            capture_blocked_ads = int(cap.get("blocked_ads") or 0) + int(cap.get("blocked_popups") or 0)
+    result = run_video_download(
+        url,
+        platform,
+        payload.get("quality", "Terbaik"),
+        payload.get("name", ""),
+        progress,
+        cancel,
+        http_headers=captured_headers,
+        title_hint=title_hint,
+        blocked_ads=capture_blocked_ads,
+        referer=payload.get("referer"),
+    )
+    files = {result_key: register_file(job, result_key, result["path"], Path(result["path"]).name, inline=True)}
+    metadata = {"title": result["title"], "size": result["size"]}
+    if result.get("blocked_ads"):
+        metadata["blocked_ads"] = result["blocked_ads"]
+    return files, metadata
+
+
 def run_job(job, payload):
     cancel = job["cancel"]
 
@@ -550,85 +668,85 @@ def run_job(job, payload):
                 metadata = {key: result[key] for key in ("text", "title", "words", "sentences")}
                 metadata["source_type"] = "file" if payload.get("upload_id") else "youtube"
             elif kind == "download":
-                url = str(payload.get("url", ""))
-                platform = payload.get("platform", "YouTube")
-                if platform == "TikTok" and "/photo/" in url.lower():
-                    result = run_tiktok_photo_download(url, payload.get("name", ""), progress, cancel)
-                    files = {
-                        f"image_{index}": register_file(job, f"image_{index}", image["path"], image["filename"], inline=True)
-                        for index, image in enumerate(result["images"], 1)
-                    }
-                    metadata = {"title": result["title"], "images": len(result["images"])}
-                elif platform == "TikTok":
-                    result = run_tiktok_video_download(
-                        url, payload.get("name", ""), progress, cancel,
-                    )
-                    files = {"result": register_file(job, "result", result["path"], Path(result["path"]).name, inline=True)}
-                    metadata = {"title": result["title"], "size": result["size"]}
-                elif platform == "Instagram" and "/p/" in url.lower():
-                    photo_error = None
-                    try:
-                        result = run_instagram_photo_download(url, payload.get("name", ""), progress, cancel)
-                    except Cancelled:
-                        raise
-                    except Exception as error:
-                        photo_error = error
-                        result = None
-                    if result:
-                        files = {
-                            f"image_{index}": register_file(job, f"image_{index}", image["path"], image["filename"], inline=True)
-                            for index, image in enumerate(result["images"], 1)
+                if isinstance(payload.get("urls"), list):
+                    entries = payload["urls"]
+                    count = len(entries)
+                    batch_results = []
+                    files = {}
+                    for index, raw_entry in enumerate(entries, 1):
+                        if cancel.is_set():
+                            final_state = "cancelled"
+                            final_message = f"Dibatalkan ({len([i for i in batch_results if i['status'] == 'completed'])}/{count} selesai)."
+                            break
+                        entry = raw_entry if isinstance(raw_entry, dict) else {"url": str(raw_entry)}
+                        entry_url = str(entry.get("url", "")).strip()
+                        entry_platform = _detect_download_platform(entry_url, entry.get("platform"))
+                        entry_payload = {
+                            "url": entry_url,
+                            "platform": entry_platform,
+                            "quality": entry.get("quality") or payload.get("quality", "Terbaik"),
+                            "name": entry.get("name", ""),
+                            "referer": entry.get("referer"),
+                            "capture_id": entry.get("capture_id"),
+                            "http_headers": entry.get("http_headers"),
                         }
-                        metadata = {
-                            "title": result["title"], "images": len(result["images"]),
-                            "notice": result.get("notice"),
-                        }
-                    else:
+                        item_progress = lambda fraction, message, i=index, total=count, p=entry_platform: progress(
+                            ((i - 1) + max(0.0, min(1.0, float(fraction)))) / total,
+                            f"[{i}/{total} · {p}] {message}",
+                        )
+                        item_progress(0.01, f"Memulai unduhan {entry_url[:64]}…")
                         try:
-                            result = run_video_download(
-                                url, platform, payload.get("quality", "Terbaik"), payload.get("name", ""), progress, cancel,
+                            item_files, item_meta = _execute_single_download(
+                                job, entry_payload, item_progress, cancel, key_prefix=f"item_{index}_",
                             )
-                        except Exception as video_error:
-                            if photo_error:
-                                photo_message = str(photo_error).lower()
-                                if "no video" in str(video_error).lower() and any(
-                                    text in photo_message for text in ("login", "tanpa login", "akses publik")
-                                ):
-                                    raise ValueError(
-                                        "Instagram tidak membuka foto posting ini melalui akses publik tanpa login. "
-                                        "Jalur video tidak berlaku karena posting tersebut tidak berisi video."
-                                    ) from video_error
-                                raise ValueError(f"Gagal mengambil media Instagram. Foto: {photo_error} Video: {video_error}") from video_error
-                            raise
-                        files = {"result": register_file(job, "result", result["path"], Path(result["path"]).name, inline=True)}
-                        metadata = {"title": result["title"], "size": result["size"]}
+                            files.update(item_files)
+                            result_key = f"item_{index}_result" if f"item_{index}_result" in item_files else None
+                            image_keys = [k for k in item_files if k.startswith(f"item_{index}_image_")]
+                            batch_results.append({
+                                "index": index,
+                                "url": entry_url,
+                                "platform": entry_platform,
+                                "title": item_meta.get("title") or entry_url,
+                                "status": "completed",
+                                **({"result_key": result_key} if result_key else {}),
+                                **({"image_keys": image_keys, "images": len(image_keys)} if image_keys else {}),
+                                **({"size": item_meta["size"]} if item_meta.get("size") else {}),
+                                **({"blocked_ads": item_meta["blocked_ads"]} if item_meta.get("blocked_ads") else {}),
+                                **({"notice": item_meta["notice"]} if item_meta.get("notice") else {}),
+                            })
+                            item_progress(1, f"Selesai: {item_meta.get('title') or entry_url}")
+                        except Cancelled:
+                            final_state = "cancelled"
+                            final_message = f"Dibatalkan ({len([i for i in batch_results if i['status'] == 'completed'])}/{count} selesai)."
+                            break
+                        except Exception as error:
+                            batch_results.append({
+                                "index": index,
+                                "url": entry_url,
+                                "platform": entry_platform,
+                                "title": entry_url,
+                                "status": "failed",
+                                "error": str(error),
+                            })
+                            item_progress(1, f"Gagal: {error}")
+                    succeeded = sum(1 for item in batch_results if item["status"] == "completed")
+                    metadata = {
+                        "batch": True,
+                        "total": count,
+                        "succeeded": succeeded,
+                        "items": batch_results,
+                    }
+                    if final_state != "cancelled":
+                        if succeeded == count:
+                            final_message = f"Semua {count} tautan berhasil diunduh."
+                        elif succeeded > 0:
+                            final_state = "partial"
+                            final_message = f"{succeeded}/{count} tautan berhasil diunduh."
+                        else:
+                            final_state = "failed"
+                            final_message = f"0/{count} tautan berhasil diunduh."
                 else:
-                    captured_headers = None
-                    title_hint = None
-                    capture_blocked_ads = 0
-                    capture_id = str(payload.get("capture_id") or "").strip()
-                    if platform == "Link umum" and capture_id:
-                        cap = media_captures.get(capture_id) or safe_browsers.get(capture_id)
-                        if cap:
-                            captured_headers = (cap.get("candidate_headers") or {}).get(url)
-                            title_hint = cap.get("page_title") or None
-                            capture_blocked_ads = int(cap.get("blocked_ads") or 0) + int(cap.get("blocked_popups") or 0)
-                    result = run_video_download(
-                        url,
-                        platform,
-                        payload.get("quality", "Terbaik"),
-                        payload.get("name", ""),
-                        progress,
-                        cancel,
-                        http_headers=captured_headers,
-                        title_hint=title_hint,
-                        blocked_ads=capture_blocked_ads,
-                        referer=payload.get("referer"),
-                    )
-                    files = {"result": register_file(job, "result", result["path"], Path(result["path"]).name, inline=True)}
-                    metadata = {"title": result["title"], "size": result["size"]}
-                    if result.get("blocked_ads"):
-                        metadata["blocked_ads"] = result["blocked_ads"]
+                    files, metadata = _execute_single_download(job, payload, progress, cancel)
             elif kind == "subtitle":
                 if payload["operation"] == "transcribe":
                     result = generate_subtitles(item, payload["language"], cancel, progress)
@@ -769,8 +887,29 @@ def create_job(payload: str = Form(...)):
         source_upload = uploads.get(str(data["upload_id"]))
         if not source_upload or source_upload["kind"] != "transcription":
             raise HTTPException(404, "File audio/video tidak tersedia. Unggah kembali file tersebut.")
-    if kind in {"download", "scraping"} and not str(data.get("url", "")).strip():
+    if kind == "scraping" and not str(data.get("url", "")).strip():
         raise HTTPException(400, "Masukkan tautan terlebih dahulu.")
+    if kind == "download":
+        if "urls" in data:
+            raw_urls = data.get("urls")
+            if not isinstance(raw_urls, list) or not 1 <= len(raw_urls) <= MAX_DOWNLOAD_BATCH:
+                raise HTTPException(400, f"Batch unduhan menerima 1–{MAX_DOWNLOAD_BATCH} tautan.")
+            normalized_urls = []
+            for entry in raw_urls:
+                item_dict = entry if isinstance(entry, dict) else {"url": str(entry or "")}
+                clean_item_url = str(item_dict.get("url", "")).strip()
+                if not clean_item_url or not clean_item_url.lower().startswith(("http://", "https://")):
+                    raise HTTPException(400, "Semua baris dalam batch harus berupa URL http:// atau https:// yang valid.")
+                normalized_urls.append({
+                    "url": clean_item_url,
+                    "platform": item_dict.get("platform"),
+                    "name": str(item_dict.get("name") or "").strip(),
+                    "referer": item_dict.get("referer"),
+                    "quality": item_dict.get("quality"),
+                })
+            data["urls"] = normalized_urls
+        elif not str(data.get("url", "")).strip():
+            raise HTTPException(400, "Masukkan tautan terlebih dahulu.")
     if kind == "transcription" and not data.get("upload_id") and not str(data.get("url", "")).strip():
         raise HTTPException(400, "Masukkan tautan YouTube atau pilih file audio/video.")
     job_id = uuid.uuid4().hex
@@ -1167,6 +1306,19 @@ async def update_adblock_config(request: Request):
         raise HTTPException(400, str(error)) from error
 
 
+@app.get("/api/system/ytdlp")
+async def get_ytdlp_info(check: bool = False, force: bool = False):
+    return await run_in_threadpool(ytdlp_updater.get_ytdlp_status, check, force)
+
+
+@app.post("/api/system/ytdlp/update")
+async def run_ytdlp_update():
+    try:
+        return await run_in_threadpool(ytdlp_updater.update_ytdlp)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+
+
 @app.post("/api/adblock/lists/sync")
 async def sync_adblock_lists(request: Request):
     source_ids = None
@@ -1179,7 +1331,7 @@ async def sync_adblock_lists(request: Request):
     except Exception:
         pass
     try:
-        return await run_in_threadpool(adblock_engine.sync_community_lists, source_ids)
+        return await run_in_threadpool(adblock_engine.sync_community_lists, source_ids, auto_export=True)
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
 
@@ -1278,6 +1430,7 @@ def main():
         prepare_dirs()
         restore_jobs()
         expire_uploads(startup=True)
+        adblock_engine.start_auto_sync_scheduler()
         log_path = ROOT / "data" / "app.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         logging.basicConfig(level=logging.INFO, filename=log_path, encoding="utf-8")

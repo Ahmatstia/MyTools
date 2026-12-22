@@ -5,6 +5,7 @@ import {
   extractHostLabel,
   formatBytes,
   formatCandidateLabel,
+  parseBatchDownloadUrls,
 } from "./download-helpers";
 
 test("detectPlatformFromUrl identifies major platforms and arbitrary public embeds", () => {
@@ -56,4 +57,24 @@ test("formatCandidateLabel combines stream label, file size, and host", () => {
     { url: "https://media.example.org/clip_1080p.mp4", type: "video/mp4", label: "MP4", size: 15.2 * 1024 * 1024 }
   );
   assert.equal(mp4Label, "MP4 · 15.2 MB · media.example.org");
+});
+
+test("parseBatchDownloadUrls classifies platforms, skips comments/blanks, and flags duplicates/invalids", () => {
+  const input = [
+    "# daftar video",
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "https://www.tiktok.com/@user/video/12345",
+    "https://serverhoss.com/e/7vin23qc9irl",
+    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "bukan-url",
+    "http://localhost:3000/bad",
+  ].join("\n");
+
+  const parsed = parseBatchDownloadUrls(input);
+  assert.equal(parsed.valid.length, 3);
+  assert.equal(parsed.duplicates, 1);
+  assert.equal(parsed.invalid.length, 2);
+  assert.equal(parsed.byPlatform["YouTube"], 1);
+  assert.equal(parsed.byPlatform["TikTok"], 1);
+  assert.equal(parsed.byPlatform["Link umum"], 1);
 });

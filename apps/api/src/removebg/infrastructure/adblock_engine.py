@@ -288,6 +288,10 @@ DEFAULT_SETTINGS = {
     "block_popups": True,
     "block_overlays": True,
     "block_hex_domains": True,
+    "auto_sync": True,
+    "auto_sync_interval_days": 7,
+    "last_auto_sync_at": None,
+    "last_auto_sync_ts": 0.0,
     "custom_block": [],
     "whitelist": [],
     "sources": {},
@@ -381,6 +385,7 @@ def parse_blocklist_text(text: str) -> set[str]:
 class AdBlockEngine:
     def __init__(self, base_dir: Path | None = None):
         self._lock = threading.RLock()
+        self._sync_lock = threading.Lock()
         self._base_dir = base_dir or ADBLOCK_DIR
         self._config_path = self._base_dir / "config.json"
         self._lists_dir = self._base_dir / "lists"
@@ -389,6 +394,7 @@ class AdBlockEngine:
         self._custom_block_set: frozenset[str] = frozenset()
         self._whitelist_set: frozenset[str] = frozenset()
         self._loaded = False
+        self._auto_sync_timer: threading.Timer | None = None
 
     def _ensure_loaded(self):
         if self._loaded:
@@ -406,9 +412,15 @@ class AdBlockEngine:
             try:
                 saved = json.loads(self._config_path.read_text(encoding="utf-8"))
                 if isinstance(saved, dict):
-                    for key in ("enabled", "block_ads", "block_popups", "block_overlays", "block_hex_domains"):
+                    for key in ("enabled", "block_ads", "block_popups", "block_overlays", "block_hex_domains", "auto_sync"):
                         if isinstance(saved.get(key), bool):
                             merged[key] = saved[key]
+                    if isinstance(saved.get("auto_sync_interval_days"), int):
+                        merged["auto_sync_interval_days"] = max(1, min(30, saved["auto_sync_interval_days"]))
+                    if isinstance(saved.get("last_auto_sync_at"), str):
+                        merged["last_auto_sync_at"] = saved["last_auto_sync_at"]
+                    if isinstance(saved.get("last_auto_sync_ts"), (int, float)) and saved["last_auto_sync_ts"] >= 0:
+                        merged["last_auto_sync_ts"] = float(saved["last_auto_sync_ts"])
                     if isinstance(saved.get("custom_block"), list):
                         merged["custom_block"] = sorted({d for item in saved["custom_block"] if (d := normalize_domain(item))})
                     if isinstance(saved.get("whitelist"), list):
@@ -460,12 +472,21 @@ class AdBlockEngine:
                     "updated_at": saved.get("updated_at"),
                 })
             combined_count = len(BUILTIN_AD_DOMAINS | self._community_domains | self._custom_block_set)
+            interval_days = int(self._config.get("auto_sync_interval_days") or 7)
+            last_sync_ts = float(self._config.get("last_auto_sync_ts") or 0.0)
+            auto_sync_due = bool(self._config.get("auto_sync", True)) and (
+                last_sync_ts <= 0 or (time.time() - last_sync_ts) >= interval_days * 86400
+            )
             return {
                 "enabled": self._config["enabled"],
                 "block_ads": self._config["block_ads"],
                 "block_popups": self._config["block_popups"],
                 "block_overlays": self._config["block_overlays"],
                 "block_hex_domains": self._config["block_hex_domains"],
+                "auto_sync": bool(self._config.get("auto_sync", True)),
+                "auto_sync_interval_days": interval_days,
+                "last_auto_sync_at": self._config.get("last_auto_sync_at"),
+                "auto_sync_due": auto_sync_due,
                 "custom_block": list(self._config["custom_block"]),
                 "whitelist": list(self._config["whitelist"]),
                 "builtin_count": len(BUILTIN_AD_DOMAINS),
@@ -482,9 +503,15 @@ class AdBlockEngine:
         if not isinstance(updates, dict):
             raise ValueError("Pengaturan AdBlock tidak valid.")
         with self._lock:
-            for key in ("enabled", "block_ads", "block_popups", "block_overlays", "block_hex_domains"):
+            for key in ("enabled", "block_ads", "block_popups", "block_overlays", "block_hex_domains", "auto_sync"):
                 if key in updates:
                     self._config[key] = bool(updates[key])
+            if "auto_sync_interval_days" in updates:
+                try:
+                    days = int(updates["auto_sync_interval_days"])
+                except (TypeError, ValueError) as error:
+                    raise ValueError("Interval auto-sync harus berupa angka hari (1–30).") from error
+                self._config["auto_sync_interval_days"] = max(1, min(30, days))
             if "custom_block" in updates:
                 if not isinstance(updates["custom_block"], list):
                     raise ValueError("Daftar custom_block harus berupa list domain.")
@@ -571,55 +598,111 @@ class AdBlockEngine:
                 return True, "ad_path_pattern"
         return False, ""
 
-    def sync_community_lists(self, source_ids: list[str] | None = None) -> dict:
+    def sync_community_lists(self, source_ids: list[str] | None = None, *, auto_export: bool = False) -> dict:
         """Download and cache community ad/popunder blocklists through public_proxy."""
         self._ensure_loaded()
         targets = [sid for sid in (source_ids or list(COMMUNITY_SOURCES.keys())) if sid in COMMUNITY_SOURCES]
         if not targets:
             raise ValueError("Pilih minimal satu daftar filter komunitas.")
 
-        self._lists_dir.mkdir(parents=True, exist_ok=True)
-        synced = {}
-        errors = {}
-        with public_proxy() as proxy:
-            session = requests.Session()
-            session.trust_env = False
-            session.proxies = proxy.requests
-            session.headers.update({"User-Agent": "MyTools Local AdBlock List Sync"})
-            try:
-                for sid in targets:
-                    meta = COMMUNITY_SOURCES[sid]
-                    try:
-                        resp = session.get(meta["url"], timeout=(12, 30))
-                        resp.raise_for_status()
-                        domains = parse_blocklist_text(resp.text)
-                        if not domains:
-                            raise ValueError("Daftar kosong atau format tidak dikenali.")
-                        out_file = self._lists_dir / f"{sid}.txt"
-                        tmp_file = out_file.with_suffix(".tmp")
-                        tmp_file.write_text("\n".join(sorted(domains)) + "\n", encoding="utf-8")
-                        tmp_file.replace(out_file)
-                        synced[sid] = {
-                            "count": len(domains),
-                            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                        }
-                    except Exception as error:
-                        errors[sid] = str(error)
-            finally:
-                session.close()
+        if not self._sync_lock.acquire(blocking=False):
+            raise ValueError("Sinkronisasi daftar filter sedang berjalan. Tunggu beberapa saat.")
+        try:
+            self._lists_dir.mkdir(parents=True, exist_ok=True)
+            synced = {}
+            errors = {}
+            with public_proxy() as proxy:
+                session = requests.Session()
+                session.trust_env = False
+                session.proxies = proxy.requests
+                session.headers.update({"User-Agent": "MyTools Local AdBlock List Sync"})
+                try:
+                    for sid in targets:
+                        meta = COMMUNITY_SOURCES[sid]
+                        try:
+                            resp = session.get(meta["url"], timeout=(12, 30))
+                            resp.raise_for_status()
+                            domains = parse_blocklist_text(resp.text)
+                            if not domains:
+                                raise ValueError("Daftar kosong atau format tidak dikenali.")
+                            out_file = self._lists_dir / f"{sid}.txt"
+                            tmp_file = out_file.with_suffix(".tmp")
+                            tmp_file.write_text("\n".join(sorted(domains)) + "\n", encoding="utf-8")
+                            tmp_file.replace(out_file)
+                            synced[sid] = {
+                                "count": len(domains),
+                                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            }
+                        except Exception as error:
+                            errors[sid] = str(error)
+                finally:
+                    session.close()
 
-        if not synced and errors:
-            first_err = next(iter(errors.values()))
-            raise ValueError(f"Gagal memperbarui daftar filter komunitas: {first_err}")
+            if not synced and errors:
+                first_err = next(iter(errors.values()))
+                raise ValueError(f"Gagal memperbarui daftar filter komunitas: {first_err}")
+
+            now_ts = time.time()
+            now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+            with self._lock:
+                self._config.setdefault("sources", {}).update(synced)
+                self._config["last_auto_sync_ts"] = now_ts
+                self._config["last_auto_sync_at"] = now_str
+                self._rebuild_sets_locked()
+                self._save_config_locked()
+
+            extension_export = None
+            if auto_export and (EXTENSION_DIR / "manifest.json").is_file():
+                try:
+                    extension_export = self.export_extension_rules()
+                except Exception:
+                    extension_export = None
+
+            result = self.get_public_config()
+            result["sync_errors"] = errors
+            if extension_export:
+                result["extension_export"] = extension_export
+            return result
+        finally:
+            self._sync_lock.release()
+
+    def is_auto_sync_due(self) -> bool:
+        self._ensure_loaded()
+        with self._lock:
+            if not self._config.get("auto_sync", True):
+                return False
+            interval_days = max(1, int(self._config.get("auto_sync_interval_days") or 7))
+            last_ts = float(self._config.get("last_auto_sync_ts") or 0.0)
+            return last_ts <= 0 or (time.time() - last_ts) >= interval_days * 86400
+
+    def run_auto_sync_if_due(self, *, auto_export: bool = True) -> bool:
+        if not self.is_auto_sync_due():
+            return False
+        try:
+            self.sync_community_lists(auto_export=auto_export)
+            return True
+        except Exception:
+            return False
+
+    def start_auto_sync_scheduler(self, initial_delay_seconds: float = 20.0, check_interval_seconds: float = 6 * 3600.0):
+        """Start a lightweight background daemon scheduler that refreshes community lists when due."""
+        def _tick():
+            try:
+                self.run_auto_sync_if_due(auto_export=True)
+            finally:
+                with self._lock:
+                    timer = threading.Timer(check_interval_seconds, _tick)
+                    timer.daemon = True
+                    self._auto_sync_timer = timer
+                    timer.start()
 
         with self._lock:
-            self._config.setdefault("sources", {}).update(synced)
-            self._rebuild_sets_locked()
-            self._save_config_locked()
-
-        result = self.get_public_config()
-        result["sync_errors"] = errors
-        return result
+            if self._auto_sync_timer is not None:
+                return
+            timer = threading.Timer(initial_delay_seconds, _tick)
+            timer.daemon = True
+            self._auto_sync_timer = timer
+            timer.start()
 
     def export_extension_rules(self, ext_dir: Path | None = None) -> dict:
         """Export current rules (built-in + popup/community + custom + whitelist) to the Chrome MV3 extension."""

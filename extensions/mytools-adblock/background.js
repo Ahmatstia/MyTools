@@ -1,4 +1,6 @@
-/* MyTools AdBlock V2 — Background Service Worker (Strict Popup Tab & Window Terminator + Live DNR Counter) */
+/* MyTools AdBlock V2.4 — Background Service Worker (Popup Terminator, Live Video Sniffer & 1-Click MyTools Bridge) */
+
+const MYTOOLS_API = "http://127.0.0.1:7860";
 
 const DEFAULT_STATE = {
   enabled: true,
@@ -65,6 +67,252 @@ function domainMatchesList(host, list) {
   const h = (host || "").toLowerCase().replace(/\.$/, "");
   if (!h || !Array.isArray(list)) return false;
   return list.some((d) => h === d || h.endsWith("." + d));
+}
+
+function detectPlatformFromUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl || "");
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "Link umum";
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "youtu.be" || host === "youtube.com" || host.endsWith(".youtube.com")) return "YouTube";
+    if (host === "instagram.com" || host.endsWith(".instagram.com")) return "Instagram";
+    if (host === "tiktok.com" || host.endsWith(".tiktok.com")) return "TikTok";
+    if (host === "twitter.com" || host === "x.com" || host.endsWith(".twitter.com") || host.endsWith(".x.com")) return "Twitter/X";
+    return "Link umum";
+  } catch {
+    return "Link umum";
+  }
+}
+
+function formatBytesShort(bytes) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1024 * 1024 * 1024) return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${Math.round(n / 1024)} KB`;
+  return `${Math.round(n)} B`;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 2200) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function checkMyToolsBackend() {
+  try {
+    const resp = await fetchWithTimeout(`${MYTOOLS_API}/api/health`, { cache: "no-store" }, 1600);
+    if (!resp.ok) return { online: false, gpu: null };
+    const data = await resp.json().catch(() => ({}));
+    return { online: Boolean(data && data.ok), gpu: data?.gpu || null };
+  } catch {
+    return { online: false, gpu: null };
+  }
+}
+
+async function getMyToolsSessionToken() {
+  const resp = await fetchWithTimeout(`${MYTOOLS_API}/api/session-token`, { cache: "no-store" }, 2000);
+  if (!resp.ok) throw new Error("Gagal mengambil token sesi MyTools.");
+  const data = await resp.json();
+  if (!data?.token) throw new Error("Token sesi MyTools tidak tersedia.");
+  return data.token;
+}
+
+async function sendDownloadToMyTools({ url, platform, referer, name }) {
+  try {
+    const token = await getMyToolsSessionToken();
+    const resolvedPlatform = platform || detectPlatformFromUrl(url);
+    const payload = {
+      kind: "download",
+      url,
+      platform: resolvedPlatform,
+      quality: "Terbaik",
+      name: (name || "").trim(),
+      ...(resolvedPlatform === "Link umum" && referer ? { referer } : {}),
+    };
+    const form = new FormData();
+    form.append("payload", JSON.stringify(payload));
+    const resp = await fetchWithTimeout(
+      `${MYTOOLS_API}/api/jobs`,
+      {
+        method: "POST",
+        headers: { "X-MyTools-Token": token },
+        body: form,
+      },
+      6000
+    );
+    const body = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      return { ok: false, offline: false, error: body.detail || `Server membalas HTTP ${resp.status}.` };
+    }
+    return {
+      ok: true,
+      jobId: body.id,
+      openUrl: `${MYTOOLS_API}/unduh-media/?job=${encodeURIComponent(body.id)}`,
+    };
+  } catch (err) {
+    const offline = err?.name === "AbortError" || /Failed to fetch|NetworkError/i.test(String(err?.message || err));
+    return {
+      ok: false,
+      offline,
+      error: offline ? "Server lokal MyTools belum aktif. Buka MyTools.exe terlebih dahulu." : String(err?.message || err),
+    };
+  }
+}
+
+async function syncRuleToMyTools(updates) {
+  try {
+    const token = await getMyToolsSessionToken();
+    const resp = await fetchWithTimeout(
+      `${MYTOOLS_API}/api/adblock/config`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-MyTools-Token": token,
+        },
+        body: JSON.stringify(updates),
+      },
+      2500
+    );
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function getTabVideos(tabId) {
+  if (typeof tabId !== "number" || tabId < 0) return [];
+  const key = "videos_" + tabId;
+  const data = await chrome.storage.session.get({ [key]: [] });
+  return Array.isArray(data[key]) ? data[key] : [];
+}
+
+async function recordTabVideo(tabId, candidate) {
+  if (typeof tabId !== "number" || tabId < 0 || !candidate?.url) return;
+  const key = "videos_" + tabId;
+  const list = await getTabVideos(tabId);
+  const idx = list.findIndex((item) => item.url === candidate.url);
+  if (idx >= 0) {
+    const prev = list[idx];
+    list[idx] = {
+      ...prev,
+      ...candidate,
+      score: Math.max(prev.score || 0, candidate.score || 0),
+      size: Math.max(prev.size || 0, candidate.size || 0),
+    };
+  } else {
+    list.push(candidate);
+  }
+  list.sort((a, b) => (b.score || 0) - (a.score || 0) || (b.size || 0) - (a.size || 0) || (b.at || 0) - (a.at || 0));
+  await chrome.storage.session.set({ [key]: list.slice(0, 12) });
+}
+
+function parseContentSize(headers) {
+  let contentRange = "";
+  let contentLength = "";
+  for (const h of headers || []) {
+    const name = String(h.name || "").toLowerCase();
+    if (name === "content-range") contentRange = String(h.value || "");
+    else if (name === "content-length") contentLength = String(h.value || "");
+  }
+  const rangeMatch = /\/(\d+)\s*$/.exec(contentRange);
+  if (rangeMatch) return Number(rangeMatch[1]) || 0;
+  if (/^\d+$/.test(contentLength.trim())) return Number(contentLength.trim()) || 0;
+  return 0;
+}
+
+function isMediaAdUrl(url, host) {
+  if (!host || host === "127.0.0.1" || host === "localhost") return true;
+  if (RANDOM_HEX_DOMAIN.test(host) || POPUP_AD_PATTERNS.test(host) || AFFILIATE_HIJACK_DOMAINS.has(host)) return true;
+  if (SMARTLINK_URL_RE.test(url) || AD_PATH_RE.test(url)) return true;
+  if (/(?:preroll|midroll|vast|vpaid|advideo|doubleclick|googlesyndication)/i.test(url)) return true;
+  return false;
+}
+
+if (chrome.webRequest?.onHeadersReceived) {
+  chrome.webRequest.onHeadersReceived.addListener(
+    (details) => {
+      try {
+        if (details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 300) return;
+        const url = details.url || "";
+        if (!/^https?:\/\//i.test(url)) return;
+        const parsed = new URL(url);
+        const host = parsed.hostname.toLowerCase();
+        if (isMediaAdUrl(url, host)) return;
+
+        const path = parsed.pathname.toLowerCase();
+        if (/\.(?:ts|m4s|vtt|srt|mpd|jpg|jpeg|png|webp|gif|svg|css|js|woff2?|ico|json)$/.test(path)) return;
+
+        let contentType = "";
+        for (const h of details.responseHeaders || []) {
+          if (String(h.name || "").toLowerCase() === "content-type") {
+            contentType = String(h.value || "").split(";")[0].trim().toLowerCase();
+            break;
+          }
+        }
+        if (
+          contentType === "text/html" ||
+          contentType === "application/xhtml+xml" ||
+          contentType.includes("javascript") ||
+          contentType.startsWith("image/") ||
+          contentType.startsWith("font/") ||
+          contentType === "video/mp2t"
+        ) {
+          return;
+        }
+
+        const size = parseContentSize(details.responseHeaders);
+        const isHls =
+          path.endsWith(".m3u8") ||
+          contentType === "application/vnd.apple.mpegurl" ||
+          contentType === "application/x-mpegurl" ||
+          contentType === "audio/mpegurl" ||
+          contentType === "application/mpegurl";
+        const isDirectVideo =
+          !isHls &&
+          (contentType.startsWith("video/") || /\.(?:mp4|webm|mov|m4v)$/.test(path));
+
+        if (!isHls && !isDirectVideo) return;
+        if (isDirectVideo && size > 0 && size < 80 * 1024) return;
+
+        let label = "Video";
+        let score = 72;
+        if (isHls) {
+          const isMaster = /master|index|playlist/i.test(path);
+          label = isMaster ? "HLS Master (.m3u8)" : "HLS Stream (.m3u8)";
+          score = isMaster ? 100 : 88;
+        } else {
+          const ext = path.endsWith(".webm") || contentType.includes("webm")
+            ? "WebM"
+            : path.endsWith(".mov") || contentType.includes("quicktime")
+            ? "MOV"
+            : "MP4";
+          const sizeTxt = formatBytesShort(size);
+          label = sizeTxt ? `${ext} · ${sizeTxt}` : ext;
+          score = size >= 5 * 1024 * 1024 ? 95 : size >= 1024 * 1024 ? 86 : 74;
+        }
+
+        const referer = details.documentUrl || details.initiator || "";
+        recordTabVideo(details.tabId, {
+          url,
+          host: host.replace(/^www\./, ""),
+          type: isHls ? "application/vnd.apple.mpegurl" : contentType || "video/mp4",
+          label,
+          size,
+          score,
+          referer: /^https?:\/\//i.test(referer) ? referer : "",
+          at: Date.now(),
+        }).catch(() => {});
+      } catch {}
+    },
+    { urls: ["http://*/*", "https://*/*"], types: ["media", "xmlhttprequest", "other", "object"] },
+    ["responseHeaders"]
+  );
 }
 
 async function getState() {
@@ -384,7 +632,7 @@ if (chrome.webNavigation?.onBeforeNavigate) {
 // 5. Catch late-redirecting popup tabs & track last known good URL of each tab
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.status === "loading" && changeInfo.url) {
-    await chrome.storage.session.set({ ["tab_" + tabId]: 0 });
+    await chrome.storage.session.set({ ["tab_" + tabId]: 0, ["videos_" + tabId]: [] });
     updateBadge(tabId, 0);
   }
 
@@ -431,7 +679,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   recentRealLinks.delete(tabId);
   lastGoodTabUrl.delete(tabId);
   restoreCooldown.delete(tabId);
-  chrome.storage.session.remove("tab_" + tabId).catch(() => {});
+  chrome.storage.session.remove(["tab_" + tabId, "videos_" + tabId]).catch(() => {});
 });
 
 chrome.tabs.onActivated.addListener(({ tabId }) => {
@@ -464,25 +712,73 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return;
     }
 
+    if (msg.type === "DOM_VIDEO_DETECTED") {
+      const tabId = sender.tab ? sender.tab.id : -1;
+      const rawUrl = String(msg.url || "");
+      if (tabId >= 0 && /^https?:\/\//i.test(rawUrl)) {
+        try {
+          const parsed = new URL(rawUrl);
+          const host = parsed.hostname.toLowerCase();
+          if (!isMediaAdUrl(rawUrl, host)) {
+            const path = parsed.pathname.toLowerCase();
+            const isHls = path.endsWith(".m3u8");
+            await recordTabVideo(tabId, {
+              url: rawUrl,
+              host: host.replace(/^www\./, ""),
+              type: isHls ? "application/vnd.apple.mpegurl" : "video/mp4",
+              label: isHls ? "HLS (.m3u8)" : "Video DOM",
+              size: 0,
+              score: isHls ? 86 : 75,
+              referer: /^https?:\/\//i.test(msg.referer || "") ? msg.referer : "",
+              at: Date.now(),
+            });
+          }
+        } catch {}
+      }
+      sendResponse({ ok: true });
+      return;
+    }
+
+    if (msg.type === "DOWNLOAD_IN_MYTOOLS") {
+      const result = await sendDownloadToMyTools({
+        url: String(msg.url || ""),
+        platform: msg.platform || undefined,
+        referer: msg.referer || "",
+        name: msg.name || "",
+      });
+      sendResponse(result);
+      return;
+    }
+
     if (msg.type === "GET_POPUP_DATA") {
-      const state = await getState();
-      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const [state, [activeTab], mytools] = await Promise.all([
+        getState(),
+        chrome.tabs.query({ active: true, currentWindow: true }),
+        checkMyToolsBackend(),
+      ]);
       const tabId = activeTab ? activeTab.id : -1;
       const tabUrl = activeTab && activeTab.url ? activeTab.url : "";
+      const tabTitle = activeTab && activeTab.title ? activeTab.title : "";
       let host = "";
       try {
         if (/^https?:/i.test(tabUrl)) host = new URL(tabUrl).hostname.toLowerCase().replace(/^www\./, "");
       } catch {}
-      const tabBlocked = tabId >= 0 ? await getTabCount(tabId) : 0;
+      const [tabBlocked, videos] = tabId >= 0
+        ? await Promise.all([getTabCount(tabId), getTabVideos(tabId)])
+        : [0, []];
       const isWhitelisted = host ? domainMatchesList(host, state.whitelist) : false;
       sendResponse({
         ok: true,
         state,
         tabId,
         tabUrl,
+        tabTitle,
         host,
+        detectedPlatform: detectPlatformFromUrl(tabUrl),
         tabBlocked,
         isWhitelisted,
+        videos: videos.slice(0, 5),
+        mytools,
       });
       return;
     }
@@ -490,6 +786,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (msg.type === "UPDATE_SETTINGS") {
       const cur = await getState();
       const next = { ...cur };
+      const mytoolsSyncPayload = {};
       for (const k of ["enabled", "blockAds", "blockPopups", "blockOverlays", "blockHexDomains"]) {
         if (typeof msg.patch?.[k] === "boolean") next[k] = msg.patch[k];
       }
@@ -500,6 +797,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           next.whitelist = exists
             ? next.whitelist.filter((d) => d !== clean)
             : [...new Set([...next.whitelist, clean])].sort();
+          mytoolsSyncPayload[exists ? "remove_whitelist" : "add_whitelist"] = clean;
         }
       }
       if (msg.addCustomBlock) {
@@ -507,17 +805,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         if (clean) {
           next.customBlock = [...new Set([...next.customBlock, clean])].sort();
           next.whitelist = next.whitelist.filter((d) => d !== clean);
+          mytoolsSyncPayload.add_block = clean;
         }
       }
       if (msg.removeCustomBlock) {
         const clean = normalizeDomain(msg.removeCustomBlock);
         next.customBlock = next.customBlock.filter((d) => d !== clean);
+        if (clean) mytoolsSyncPayload.remove_block = clean;
       }
       await chrome.storage.local.set(next);
       await syncDnrRules();
+      let syncedToMyTools = false;
+      if (Object.keys(mytoolsSyncPayload).length > 0) {
+        syncedToMyTools = await syncRuleToMyTools(mytoolsSyncPayload);
+      }
       const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (activeTab?.id >= 0) await updateBadge(activeTab.id, undefined, next);
-      sendResponse({ ok: true, state: next });
+      sendResponse({ ok: true, state: next, syncedToMyTools });
       return;
     }
 

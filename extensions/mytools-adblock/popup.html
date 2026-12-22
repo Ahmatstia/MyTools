@@ -12,7 +12,12 @@
       <div class="brand">
         <span class="brand-badge">🛡</span>
         <div>
-          <h1>MyTools AdBlock</h1>
+          <div class="title-row">
+            <h1>MyTools AdBlock</h1>
+            <span id="backend-pill" class="backend-pill offline" title="Status server lokal MyTools (127.0.0.1:7860)">
+              <span class="dot"></span><span id="backend-text">Cek…</span>
+            </span>
+          </div>
           <p id="host-label">Memeriksa situs…</p>
         </div>
       </div>
@@ -40,6 +45,21 @@
       </div>
     </section>
 
+    <section id="detected-section" class="detected-box" hidden>
+      <div class="section-head">
+        <span class="section-title">🎬 Video Terdeteksi di Tab Ini</span>
+        <span id="detected-count" class="count-pill">0</span>
+      </div>
+      <div id="video-list" class="video-list"></div>
+    </section>
+
+    <section class="actions">
+      <button type="button" id="btn-download-mytools" class="btn-primary">
+        ⬇ Unduh Halaman Ini di MyTools (1-Klik)
+      </button>
+      <div id="download-status" class="download-status" hidden></div>
+    </section>
+
     <section class="toggles">
       <label class="row-toggle">
         <span>Blokir Iklan &amp; Tracker</span>
@@ -60,15 +80,20 @@
         <input id="custom-input" type="text" placeholder="Blokir domain kustom (mis. ads.site.com)" />
         <button type="submit" class="btn-mini">Blokir</button>
       </form>
+      <div class="quick-block-row">
+        <button type="button" id="btn-block-current" class="btn-danger-mini" hidden>
+          ⛔ Blokir Domain Situs Ini Permanen
+        </button>
+      </div>
       <div id="custom-msg" class="hint"></div>
     </section>
 
-    <section class="actions">
-      <button type="button" id="btn-download-mytools" class="btn-primary">
-        ⬇ Unduh Video Tab Ini di MyTools
+    <section class="footer-actions">
+      <button type="button" id="btn-open-downloader" class="btn-secondary">
+        🌐 Buka Halaman Unduh
       </button>
       <button type="button" id="btn-open-dashboard" class="btn-secondary">
-        🛡 Buka Dashboard AdBlock MyTools
+        🛡 Dashboard AdBlock
       </button>
     </section>
   </div>

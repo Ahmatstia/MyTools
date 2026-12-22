@@ -2421,3 +2421,184 @@ textarea.control {
 }
 
 body:has(.studio-drawer-backdrop), body:has(.cmd-backdrop) { overflow: hidden; }
+
+/* ==========================================================================
+   Batch Download UI & yt-dlp Engine Status Bar
+   ========================================================================== */
+
+.download-mode-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-soft);
+}
+
+.download-mode-tab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.download-mode-tab:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.download-mode-tab.active {
+  border-color: var(--accent-border);
+  background: var(--surface);
+  color: var(--accent-dark);
+  box-shadow: var(--shadow-xs);
+}
+
+.batch-textarea {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  min-height: 132px;
+}
+
+.batch-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.batch-count-ok,
+.batch-platform-pill,
+.batch-warn-pill,
+.batch-err-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.batch-count-ok {
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-dark);
+}
+
+.batch-platform-pill {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+
+.batch-warn-pill {
+  background: #fefce8;
+  border: 1px solid #fde68a;
+  color: #92400e;
+}
+
+.batch-err-pill {
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  color: var(--danger);
+}
+
+.batch-download-results {
+  display: grid;
+  gap: 14px;
+}
+
+.batch-download-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border: 1px solid var(--accent-border);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  font-size: 13px;
+  color: var(--accent-dark);
+}
+
+.batch-download-card {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-soft);
+  display: grid;
+  gap: 10px;
+}
+
+.batch-download-card.is-failed {
+  border-color: var(--danger-border);
+  background: #fffafa;
+}
+
+.batch-download-card-head h4 {
+  margin: 6px 0 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.ytdlp-bar {
+  margin-top: 14px;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-soft);
+  display: grid;
+  gap: 8px;
+}
+
+.ytdlp-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ytdlp-meta strong {
+  font-size: 12px;
+  color: var(--text);
+}
+
+.ytdlp-meta span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ytdlp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ytdlp-btn {
+  min-height: 32px;
+  padding: 5px 11px;
+  font-size: 12px;
+  width: auto;
+}
+
+.ytdlp-notice {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--accent-dark);
+  line-height: 1.45;
+}

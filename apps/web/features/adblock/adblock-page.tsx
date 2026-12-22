@@ -34,6 +34,10 @@ type AdBlockConfig = {
   block_popups: boolean;
   block_overlays: boolean;
   block_hex_domains: boolean;
+  auto_sync: boolean;
+  auto_sync_interval_days: number;
+  last_auto_sync_at: string | null;
+  auto_sync_due: boolean;
   custom_block: string[];
   whitelist: string[];
   builtin_count: number;
@@ -209,7 +213,7 @@ export default function AdBlockPage() {
     }
   }
 
-  async function updateToggle(field: keyof Pick<AdBlockConfig, "enabled" | "block_ads" | "block_popups" | "block_overlays" | "block_hex_domains">, value: boolean) {
+  async function updateToggle(field: keyof Pick<AdBlockConfig, "enabled" | "block_ads" | "block_popups" | "block_overlays" | "block_hex_domains" | "auto_sync">, value: boolean) {
     setError("");
     try {
       const updated: AdBlockConfig = await responseJson(
@@ -222,6 +226,23 @@ export default function AdBlockPage() {
       setConfig(updated);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Gagal menyimpan pengaturan.");
+    }
+  }
+
+  async function updateAutoSyncInterval(days: number) {
+    setError("");
+    try {
+      const updated: AdBlockConfig = await responseJson(
+        await apiFetch(API + "/api/adblock/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ auto_sync_interval_days: days }),
+        })
+      );
+      setConfig(updated);
+      setNotice(`Jadwal auto-sync diatur setiap ${updated.auto_sync_interval_days} hari.`);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Gagal mengubah jadwal auto-sync.");
     }
   }
 
@@ -259,8 +280,12 @@ export default function AdBlockPage() {
       );
       setConfig(data);
       const errCount = Object.keys(data.sync_errors || {}).length;
+      const extNote = data.extension_export
+        ? ` Aturan ekstensi Chrome (${Number(data.extension_export.rules_count).toLocaleString("id-ID")} aturan) ikut diperbarui otomatis.`
+        : "";
       setNotice(
         `Berhasil memperbarui filter komunitas! Total aktif: ${data.total_active_domains.toLocaleString("id-ID")} domain iklan & pop-up.` +
+          extNote +
           (errCount ? ` (${errCount} sumber gagal dijangkau)` : "")
       );
     } catch (reason) {
@@ -667,6 +692,42 @@ export default function AdBlockPage() {
                   </div>
                 ))}
               </div>
+
+              {config && (
+                <div className="adblock-autosync-box">
+                  <label className="adblock-autosync-toggle">
+                    <span>
+                      <strong>Auto-Sync Filter di Latar Belakang</strong>
+                      <small>
+                        Otomatis perbarui daftar blokir &amp; ekspor ke ekstensi Chrome saat server aktif.
+                        {config.last_auto_sync_at ? ` Terakhir: ${config.last_auto_sync_at}` : ""}
+                      </small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(config.auto_sync)}
+                      onChange={(e) => updateToggle("auto_sync", e.target.checked)}
+                    />
+                  </label>
+                  {config.auto_sync && (
+                    <div className="adblock-autosync-row">
+                      <span>Interval pembaruan:</span>
+                      <select
+                        className="control select-control"
+                        style={{ minHeight: 34, padding: "4px 32px 4px 10px", fontSize: 12, width: "auto" }}
+                        value={config.auto_sync_interval_days}
+                        onChange={(e) => updateAutoSyncInterval(Number(e.target.value))}
+                        aria-label="Interval auto-sync filter AdBlock"
+                      >
+                        <option value={3}>Setiap 3 hari</option>
+                        <option value={7}>Setiap 7 hari</option>
+                        <option value={14}>Setiap 14 hari</option>
+                        <option value={30}>Setiap 30 hari</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <button type="button" className="primary-button" onClick={syncCommunityLists} disabled={syncing}>
                 {syncing ? <LoaderCircle size={16} className="spin" /> : <RefreshCw size={16} />}

@@ -1,11 +1,11 @@
 "use client";
 
 import {
-  ArrowDownToLine, Check, ExternalLink, FileText,
-  LoaderCircle, Monitor, MousePointer2, ScanSearch,
+  ArrowDownToLine, Check, ExternalLink, FileText, Layers, Link2,
+  LoaderCircle, Monitor, MousePointer2, RefreshCw, ScanSearch,
   ShieldCheck, Terminal, Upload, WandSparkles, X,
 } from "lucide-react";
-import { ChangeEvent, FormEvent, MouseEvent, useCallback, useEffect, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useClientReady } from "@/components/use-draft-warning";
 import { StudioShell } from "@/components/studio-shell";
 import { type MediaTool } from "@/components/tool-navigation";
@@ -13,10 +13,13 @@ import { TerminalProcessingView } from "@/components/terminal-processing-view";
 import { TranscriptWorkspace } from "@/components/transcript-workspace";
 import { API, apiFetch, mutationToken } from "@/local-api";
 import {
+  MAX_DOWNLOAD_BATCH,
   type CandidateMeta,
   type DownloadPlatform,
   detectPlatformFromUrl,
+  formatBytes,
   formatCandidateLabel,
+  parseBatchDownloadUrls,
 } from "./download-helpers";
 
 type Feature = MediaTool;
@@ -32,6 +35,32 @@ type VideoBatchUpload = Uploaded & { outputName: string };
 type TranscriptionUpload = { id?: string; filename: string; size: number; previewUrl: string; mediaType: "audio" | "video" };
 type FileResult = { url: string; filename: string };
 type VideoBatchResult = { filename: string; status: "completed" | "failed"; result_key?: string; preview_key?: string; error?: string; report?: { frames: number; processed_seconds: number } };
+type DownloadBatchResult = {
+  index: number;
+  url: string;
+  platform: DownloadPlatform | string;
+  title: string;
+  status: "completed" | "failed";
+  result_key?: string;
+  image_keys?: string[];
+  images?: number;
+  size?: number;
+  blocked_ads?: number;
+  notice?: string;
+  error?: string;
+};
+type YtdlpStatus = {
+  installed_version: string;
+  loaded_version?: string;
+  latest_version?: string | null;
+  update_available: boolean;
+  updating: boolean;
+  last_checked_at?: string | null;
+  last_updated_at?: string | null;
+  last_error?: string | null;
+  restart_recommended?: boolean;
+  message?: string;
+};
 type Job = {
   id: string;
   kind: Feature;
@@ -46,8 +75,11 @@ type Job = {
   progress_updated_at?: number;
   result?: {
     title?: string; text?: string; words?: number; sentences?: number; size?: number; images?: number; blocked_ads?: number; notice?: string; source_type?: "file" | "youtube";
+    batch?: boolean;
+    total?: number;
+    succeeded?: number;
     report?: { frames: number; processed_seconds: number };
-    items?: VideoBatchResult[];
+    items?: Array<VideoBatchResult | DownloadBatchResult>;
     files: Record<string, FileResult>;
   } | null;
 };
@@ -130,10 +162,16 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
   const [transcriptionUpload, setTranscriptionUpload] = useState<TranscriptionUpload | null>(null);
   const [language, setLanguage] = useState("Auto");
   const [platform, setPlatform] = useState<DownloadPlatform>("YouTube");
+  const [downloadMode, setDownloadMode] = useState<"single" | "batch">("single");
+  const [batchUrlsText, setBatchUrlsText] = useState("");
   const [autoDetectedPlatform, setAutoDetectedPlatform] = useState<DownloadPlatform | null>(null);
   const [downloadUrl, setDownloadUrl] = useState("");
   const [capturedReferer, setCapturedReferer] = useState<string | null>(null);
   const [downloadQuality, setDownloadQuality] = useState("Terbaik");
+  const [ytdlp, setYtdlp] = useState<YtdlpStatus | null>(null);
+  const [checkingYtdlp, setCheckingYtdlp] = useState(false);
+  const [updatingYtdlp, setUpdatingYtdlp] = useState(false);
+  const [ytdlpNotice, setYtdlpNotice] = useState("");
   const [job, setJob] = useState<Job | null>(null);
   const [working, setBusy] = useState(false);
   const ready = useClientReady();
@@ -150,6 +188,8 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
       const requestedUrl = params.get("url");
       const requestedPlatform = params.get("platform");
       const requestedCapture = params.get("capture_id");
+      const requestedReferer = params.get("referer");
+      const requestedName = params.get("name");
       const validPlatforms: DownloadPlatform[] = ["YouTube", "Instagram", "TikTok", "Twitter/X", "Link umum"];
       if (requestedPlatform && validPlatforms.includes(requestedPlatform as DownloadPlatform)) {
         setPlatform(requestedPlatform as DownloadPlatform);
@@ -161,7 +201,15 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
         if (requestedCapture) {
           setCapturedSource({ captureId: requestedCapture, url: requestedUrl });
         }
+        if (requestedReferer) {
+          setCapturedReferer(requestedReferer);
+        }
       }
+      if (requestedName) setName(requestedName);
+      apiFetch(API + "/api/system/ytdlp", { cache: "no-store" })
+        .then(responseJson)
+        .then((status: YtdlpStatus) => setYtdlp(status))
+        .catch(() => {});
     }
     const requestedJob = params.get("job");
     if (requestedJob) {
@@ -386,6 +434,20 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
       } else {
         payload = { kind: feature, url: youtubeUrl, language, name };
       }
+    } else if (downloadMode === "batch") {
+      if (batchSummary.valid.length === 0) {
+        setError("Tempel minimal satu tautan http:// atau https:// yang valid (satu per baris).");
+        return;
+      }
+      if (batchSummary.valid.length > MAX_DOWNLOAD_BATCH) {
+        setError(`Maksimal ${MAX_DOWNLOAD_BATCH} tautan per batch (saat ini ${batchSummary.valid.length} tautan).`);
+        return;
+      }
+      payload = {
+        kind: "download",
+        urls: batchSummary.valid.map((entry) => ({ url: entry.url, platform: entry.platform })),
+        quality: downloadQuality,
+      };
     } else {
       const resolvedPlatform = detectPlatformFromUrl(downloadUrl) ?? platform;
       if (resolvedPlatform !== platform) {
@@ -405,6 +467,72 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
       };
     }
     await submitJobPayload(payload);
+  }
+
+  const batchSummary = useMemo(() => parseBatchDownloadUrls(batchUrlsText), [batchUrlsText]);
+
+  async function checkYtdlpUpdate() {
+    setCheckingYtdlp(true);
+    setYtdlpNotice("");
+    try {
+      const status: YtdlpStatus = await responseJson(
+        await apiFetch(API + "/api/system/ytdlp?check=1&force=1", { cache: "no-store" })
+      );
+      setYtdlp(status);
+      if (status.last_error) {
+        setYtdlpNotice(`Gagal cek versi terbaru: ${status.last_error}`);
+      } else if (status.update_available && status.latest_version) {
+        setYtdlpNotice(`Versi baru tersedia: ${status.latest_version} (terpasang ${status.installed_version}).`);
+      } else {
+        setYtdlpNotice(`yt-dlp sudah versi terbaru (${status.installed_version}).`);
+      }
+    } catch (reason) {
+      setYtdlpNotice(reason instanceof Error ? reason.message : "Gagal memeriksa pembaruan yt-dlp.");
+    } finally {
+      setCheckingYtdlp(false);
+    }
+  }
+
+  async function runYtdlpUpdate() {
+    setUpdatingYtdlp(true);
+    setYtdlpNotice("Mengunduh & memasang pembaruan yt-dlp…");
+    try {
+      const status: YtdlpStatus = await responseJson(
+        await apiFetch(API + "/api/system/ytdlp/update", { method: "POST" })
+      );
+      setYtdlp(status);
+      setYtdlpNotice(
+        (status.message || `yt-dlp diperbarui ke ${status.installed_version}.`) +
+          (status.restart_recommended ? " Restart server lokal bila perlu agar modul baru aktif penuh." : "")
+      );
+    } catch (reason) {
+      setYtdlpNotice(reason instanceof Error ? reason.message : "Gagal memperbarui yt-dlp.");
+    } finally {
+      setUpdatingYtdlp(false);
+    }
+  }
+
+  function downloadAllBatchFiles(items: DownloadBatchResult[], filesMap: Record<string, FileResult>) {
+    const targets: FileResult[] = [];
+    for (const item of items) {
+      if (item.status !== "completed") continue;
+      if (item.result_key && filesMap[item.result_key]) targets.push(filesMap[item.result_key]);
+      if (item.image_keys) {
+        for (const k of item.image_keys) {
+          if (filesMap[k]) targets.push(filesMap[k]);
+        }
+      }
+    }
+    targets.forEach((file, idx) => {
+      window.setTimeout(() => {
+        const anchor = document.createElement("a");
+        anchor.href = fileUrl(file, true);
+        anchor.download = file.filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+      }, idx * 350);
+    });
   }
 
   function handleDownloadUrlChange(nextUrl: string) {
@@ -559,147 +687,273 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
 
             {feature === "download" && <>
               <div className="field">
-                <label className="field-label" htmlFor="platform">Platform</label>
-                <select
-                  id="platform"
-                  className="control select-control"
-                  value={platform}
-                  onChange={(event) => {
-                    closeMediaCapture();
-                    setCapturedReferer(null);
-                    setCapturedSource(null);
-                    setAutoDetectedPlatform(null);
-                    setPlatform(event.target.value as DownloadPlatform);
-                  }}
-                >
-                  {(["YouTube", "Instagram", "TikTok", "Twitter/X", "Link umum"] as DownloadPlatform[]).map((item) => (
-                    <option key={item} value={item}>{item}</option>
-                  ))}
-                </select>
+                <label className="field-label">Mode unduhan</label>
+                <div className="download-mode-tabs" role="tablist" aria-label="Pilih mode unduhan">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={downloadMode === "single"}
+                    className={"download-mode-tab " + (downloadMode === "single" ? "active" : "")}
+                    disabled={busy || currentJobActive}
+                    onClick={() => { setDownloadMode("single"); setError(""); }}
+                  >
+                    <Link2 size={14} />Satu tautan
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={downloadMode === "batch"}
+                    className={"download-mode-tab " + (downloadMode === "batch" ? "active" : "")}
+                    disabled={busy || currentJobActive}
+                    onClick={() => { closeMediaCapture(); setDownloadMode("batch"); setError(""); }}
+                  >
+                    <Layers size={14} />Unduh massal (Batch)
+                  </button>
+                </div>
               </div>
-              <div className="field">
-                <label className="field-label" htmlFor="download-url">Tautan video atau posting foto</label>
-                <input
-                  id="download-url"
-                  className="control"
-                  type="url"
-                  value={downloadUrl}
-                  onChange={(event) => handleDownloadUrlChange(event.target.value)}
-                  placeholder={
-                    platform === "Instagram"
-                      ? "Tempel tautan posting atau reel Instagram"
-                      : platform === "TikTok"
-                      ? "Tempel tautan video atau foto TikTok"
-                      : platform === "Link umum"
-                      ? "Tempel tautan halaman/embed video apa saja, misalnya https://serverhoss.com/e/…"
-                      : "Tempel tautan video apa saja (platform terdeteksi otomatis)"
-                  }
-                />
-                {autoDetectedPlatform && (
-                  <p className="capture-detected-hint" role="status">
-                    <ShieldCheck size={14} />
-                    <span>
-                      Terdeteksi: <strong>{autoDetectedPlatform}</strong>
-                      {autoDetectedPlatform === "Link umum" ? " · mode bebas iklan & pop-up aktif" : ""}
-                    </span>
-                  </p>
-                )}
-                <p className="field-hint">
-                  {platform === "Instagram"
-                    ? "Posting foto dan carousel ditampilkan per foto; tautan reel/video tetap diunduh sebagai video."
-                    : platform === "TikTok"
-                    ? "Posting foto ditampilkan per foto. Video memakai TikWM tanpa login, lalu diubah ke H.264 MP4 agar kompatibel di Windows. URL publik video dikirim ke TikWM."
-                    : platform === "Link umum"
-                    ? "Tempel tautan halaman/embed video publik apa saja. Sistem otomatis membongkar pemutar, memblokir iklan & pop-up, lalu mengunduh aliran video bersih tanpa perlu membuka situsnya."
-                    : "Tempel tautan video publik. Jika kamu menempel tautan embed atau situs lain, platform otomatis beralih ke Link umum."}
-                </p>
-                {platform === "Link umum" && (
-                  <>
-                    <div className="capture-actions">
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        onClick={() => openMediaCapture("auto")}
-                        disabled={!downloadUrl.trim() || busy || currentJobActive}
-                        title="Pindai sumber video di latar belakang tanpa iklan dan pop-up"
-                      >
-                        <ScanSearch size={15} />
-                        Pindai otomatis
-                      </button>
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        onClick={() => openMediaCapture("interactive")}
-                        disabled={!downloadUrl.trim() || busy || currentJobActive}
-                        title="Buka halaman di browser dengan pemblokir iklan dan pop-up untuk menekan Play secara manual"
-                      >
-                        <ExternalLink size={15} />
-                        Browser bebas iklan
-                      </button>
-                    </div>
-                    {mediaCapture && (
-                      <div className="capture-panel" aria-live="polite">
-                        <div className="capture-panel-head">
-                          <p className="field-hint">{mediaCapture.message}</p>
-                          {!["failed", "cancelled"].includes(mediaCapture.state) && (
-                            <button type="button" className="text-button" onClick={closeMediaCapture}>
-                              {mediaCapture.mode === "auto" ? "Hentikan" : "Tutup browser"}
-                            </button>
+
+              {downloadMode === "batch" ? (
+                <>
+                  <div className="field">
+                    <label className="field-label" htmlFor="batch-download-urls">Daftar tautan (1 URL per baris · maks. {MAX_DOWNLOAD_BATCH})</label>
+                    <textarea
+                      id="batch-download-urls"
+                      className="control batch-textarea"
+                      rows={6}
+                      value={batchUrlsText}
+                      onChange={(event) => setBatchUrlsText(event.target.value)}
+                      placeholder={"https://www.youtube.com/watch?v=…\nhttps://www.tiktok.com/@user/video/…\nhttps://serverhoss.com/e/…"}
+                    />
+                    <div className="batch-summary-bar" aria-live="polite">
+                      {batchSummary.valid.length > 0 ? (
+                        <>
+                          <span className="batch-count-ok">
+                            <Check size={13} />{batchSummary.valid.length} tautan valid
+                          </span>
+                          {Object.entries(batchSummary.byPlatform).map(([plat, count]) => (
+                            <span className="batch-platform-pill" key={plat}>{plat}: {count}</span>
+                          ))}
+                          {batchSummary.duplicates > 0 && (
+                            <span className="batch-warn-pill">{batchSummary.duplicates} duplikat diabaikan</span>
                           )}
+                        </>
+                      ) : (
+                        <span className="field-hint" style={{ margin: 0 }}>
+                          Campur tautan YouTube, TikTok, Instagram, Twitter/X, dan Link umum sekaligus — platform dideteksi otomatis per baris.
+                        </span>
+                      )}
+                      {batchSummary.invalid.length > 0 && (
+                        <span className="batch-err-pill">{batchSummary.invalid.length} baris bukan URL publik</span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="field">
+                    <label className="field-label">Kualitas (untuk YouTube, Twitter/X &amp; Link umum)</label>
+                    <div className="choice-row">
+                      {["Terbaik", "1080p", "720p"].map((value) => (
+                        <label className="choice" key={value}>
+                          <input type="radio" checked={downloadQuality === value} onChange={() => setDownloadQuality(value)} />
+                          {value}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="field">
+                    <label className="field-label" htmlFor="platform">Platform</label>
+                    <select
+                      id="platform"
+                      className="control select-control"
+                      value={platform}
+                      onChange={(event) => {
+                        closeMediaCapture();
+                        setCapturedReferer(null);
+                        setCapturedSource(null);
+                        setAutoDetectedPlatform(null);
+                        setPlatform(event.target.value as DownloadPlatform);
+                      }}
+                    >
+                      {(["YouTube", "Instagram", "TikTok", "Twitter/X", "Link umum"] as DownloadPlatform[]).map((item) => (
+                        <option key={item} value={item}>{item}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="field-label" htmlFor="download-url">Tautan video atau posting foto</label>
+                    <input
+                      id="download-url"
+                      className="control"
+                      type="url"
+                      value={downloadUrl}
+                      onChange={(event) => handleDownloadUrlChange(event.target.value)}
+                      placeholder={
+                        platform === "Instagram"
+                          ? "Tempel tautan posting atau reel Instagram"
+                          : platform === "TikTok"
+                          ? "Tempel tautan video atau foto TikTok"
+                          : platform === "Link umum"
+                          ? "Tempel tautan halaman/embed video apa saja, misalnya https://serverhoss.com/e/…"
+                          : "Tempel tautan video apa saja (platform terdeteksi otomatis)"
+                      }
+                    />
+                    {autoDetectedPlatform && (
+                      <p className="capture-detected-hint" role="status">
+                        <ShieldCheck size={14} />
+                        <span>
+                          Terdeteksi: <strong>{autoDetectedPlatform}</strong>
+                          {autoDetectedPlatform === "Link umum" ? " · mode bebas iklan & pop-up aktif" : ""}
+                        </span>
+                      </p>
+                    )}
+                    <p className="field-hint">
+                      {platform === "Instagram"
+                        ? "Posting foto dan carousel ditampilkan per foto; tautan reel/video tetap diunduh sebagai video."
+                        : platform === "TikTok"
+                        ? "Posting foto ditampilkan per foto. Video memakai TikWM tanpa login, lalu diubah ke H.264 MP4 agar kompatibel di Windows. URL publik video dikirim ke TikWM."
+                        : platform === "Link umum"
+                        ? "Tempel tautan halaman/embed video publik apa saja. Sistem otomatis membongkar pemutar, memblokir iklan & pop-up, lalu mengunduh aliran video bersih tanpa perlu membuka situsnya."
+                        : "Tempel tautan video publik. Jika kamu menempel tautan embed atau situs lain, platform otomatis beralih ke Link umum."}
+                    </p>
+                    {platform === "Link umum" && (
+                      <>
+                        <div className="capture-actions">
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => openMediaCapture("auto")}
+                            disabled={!downloadUrl.trim() || busy || currentJobActive}
+                            title="Pindai sumber video di latar belakang tanpa iklan dan pop-up"
+                          >
+                            <ScanSearch size={15} />
+                            Pindai otomatis
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary-button"
+                            onClick={() => openMediaCapture("interactive")}
+                            disabled={!downloadUrl.trim() || busy || currentJobActive}
+                            title="Buka halaman di browser dengan pemblokir iklan dan pop-up untuk menekan Play secara manual"
+                          >
+                            <ExternalLink size={15} />
+                            Browser bebas iklan
+                          </button>
                         </div>
-                        {Boolean(mediaCapture.blocked_ads && mediaCapture.blocked_ads > 0) && (
-                          <div className="capture-shield-note">
-                            <ShieldCheck size={14} />
-                            <span>{mediaCapture.blocked_ads} iklan &amp; pop-up diblokir otomatis</span>
+                        {mediaCapture && (
+                          <div className="capture-panel" aria-live="polite">
+                            <div className="capture-panel-head">
+                              <p className="field-hint">{mediaCapture.message}</p>
+                              {!["failed", "cancelled"].includes(mediaCapture.state) && (
+                                <button type="button" className="text-button" onClick={closeMediaCapture}>
+                                  {mediaCapture.mode === "auto" ? "Hentikan" : "Tutup browser"}
+                                </button>
+                              )}
+                            </div>
+                            {Boolean(mediaCapture.blocked_ads && mediaCapture.blocked_ads > 0) && (
+                              <div className="capture-shield-note">
+                                <ShieldCheck size={14} />
+                                <span>{mediaCapture.blocked_ads} iklan &amp; pop-up diblokir otomatis</span>
+                              </div>
+                            )}
+                            {mediaCapture.candidates.map((candidate) => {
+                              const meta = mediaCapture.candidate_meta?.[candidate.url];
+                              const ref = meta?.referer || downloadUrl.trim() || null;
+                              return (
+                                <div className="capture-candidate" key={candidate.url}>
+                                  <span className="capture-candidate-label">
+                                    {formatCandidateLabel(candidate, meta)}
+                                  </span>
+                                  <div className="capture-candidate-actions">
+                                    <button
+                                      type="button"
+                                      className="text-button capture-download-btn"
+                                      disabled={busy || currentJobActive}
+                                      onClick={() => startDownloadWithSource(candidate.url, ref, mediaCapture.page_title)}
+                                    >
+                                      Unduh sumber ini
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="text-button"
+                                      onClick={() => useCapturedMedia(candidate.url, ref, mediaCapture.page_title)}
+                                    >
+                                      Pilih URL
+                                    </button>
+                                  </div>
+                                  <code>{candidate.url}</code>
+                                </div>
+                              );
+                            })}
                           </div>
                         )}
-                        {mediaCapture.candidates.map((candidate) => {
-                          const meta = mediaCapture.candidate_meta?.[candidate.url];
-                          const ref = meta?.referer || downloadUrl.trim() || null;
-                          return (
-                            <div className="capture-candidate" key={candidate.url}>
-                              <span className="capture-candidate-label">
-                                {formatCandidateLabel(candidate, meta)}
-                              </span>
-                              <div className="capture-candidate-actions">
-                                <button
-                                  type="button"
-                                  className="text-button capture-download-btn"
-                                  disabled={busy || currentJobActive}
-                                  onClick={() => startDownloadWithSource(candidate.url, ref, mediaCapture.page_title)}
-                                >
-                                  Unduh sumber ini
-                                </button>
-                                <button
-                                  type="button"
-                                  className="text-button"
-                                  onClick={() => useCapturedMedia(candidate.url, ref, mediaCapture.page_title)}
-                                >
-                                  Pilih URL
-                                </button>
-                              </div>
-                              <code>{candidate.url}</code>
-                            </div>
-                          );
-                        })}
-                      </div>
+                      </>
                     )}
-                  </>
-                )}
-              </div>
-              {platform !== "TikTok" && <div className="field"><label className="field-label">Kualitas</label><div className="choice-row">{["Terbaik", "1080p", "720p"].map((value) => <label className="choice" key={value}><input type="radio" checked={downloadQuality === value} onChange={() => setDownloadQuality(value)} />{value}</label>)}</div></div>}
-              <div className="field"><label className="field-label" htmlFor="download-name">Nama file (opsional)</label><input id="download-name" className="control" value={name} onChange={(event) => setName(event.target.value)} placeholder="otomatis dari judul video" /></div>
+                  </div>
+                  {platform !== "TikTok" && <div className="field"><label className="field-label">Kualitas</label><div className="choice-row">{["Terbaik", "1080p", "720p"].map((value) => <label className="choice" key={value}><input type="radio" checked={downloadQuality === value} onChange={() => setDownloadQuality(value)} />{value}</label>)}</div></div>}
+                  <div className="field"><label className="field-label" htmlFor="download-name">Nama file (opsional)</label><input id="download-name" className="control" value={name} onChange={(event) => setName(event.target.value)} placeholder="otomatis dari judul video" /></div>
+                </>
+              )}
             </>}
 
             <div className="button-row">
-              <button className="primary-button" type="submit" disabled={busy || currentJobActive || uploading || (feature === "video" && !uploaded && videoBatchUploads.length === 0) || (feature === "photo" && !uploaded) || (feature === "transcription" && transcriptionSource === "file" && !transcriptionUpload?.id)}>
-                {busy || currentJobActive ? <><LoaderCircle size={16} className="spin" /> Sedang diproses</> : <><WandSparkles size={16} />{featureAction(feature)}</>}
+              <button
+                className="primary-button"
+                type="submit"
+                disabled={
+                  busy ||
+                  currentJobActive ||
+                  uploading ||
+                  (feature === "video" && !uploaded && videoBatchUploads.length === 0) ||
+                  (feature === "photo" && !uploaded) ||
+                  (feature === "transcription" && transcriptionSource === "file" && !transcriptionUpload?.id) ||
+                  (feature === "download" && downloadMode === "batch" && batchSummary.valid.length === 0)
+                }
+              >
+                {busy || currentJobActive
+                  ? <><LoaderCircle size={16} className="spin" /> Sedang diproses</>
+                  : <><WandSparkles size={16} />{feature === "download" && downloadMode === "batch" ? `Unduh ${batchSummary.valid.length || ""} Tautan`.trim() : featureAction(feature)}</>}
               </button>
               {currentJobActive && <button className="danger-button" type="button" onClick={cancelJob} aria-label="Batalkan proses"><X size={16} /></button>}
             </div>
             {error && job?.state !== "failed" && <div className="error-box" role="alert">{error}</div>}
-            {showResult && jobResult && <div className="success-box"><Check size={14} style={{ verticalAlign: "-3px", marginRight: 5 }} />{job?.state === "cancelled" ? "Dibatalkan · hasil sebagian" : job?.state === "failed" ? "Gagal" : job?.state === "partial" ? "Sebagian selesai" : "Selesai"}{jobResult.items ? ` · ${jobResult.items.filter((item) => item.status === "completed").length}/${jobResult.items.length} video berhasil` : jobResult.title ? " · " + jobResult.title : ""}{jobResult.words ? " · " + jobResult.words + " kata" : ""}{jobResult.images ? " · " + jobResult.images + " foto" : ""}{jobResult.blocked_ads ? " · " + jobResult.blocked_ads + " iklan diblokir" : ""}</div>}
+            {showResult && jobResult && <div className="success-box"><Check size={14} style={{ verticalAlign: "-3px", marginRight: 5 }} />{job?.state === "cancelled" ? "Dibatalkan · hasil sebagian" : job?.state === "failed" ? "Gagal" : job?.state === "partial" ? "Sebagian selesai" : "Selesai"}{jobResult.items ? ` · ${jobResult.items.filter((item) => item.status === "completed").length}/${jobResult.items.length} ${feature === "download" ? "tautan" : "video"} berhasil` : jobResult.title ? " · " + jobResult.title : ""}{jobResult.words ? " · " + jobResult.words + " kata" : ""}{jobResult.images ? " · " + jobResult.images + " foto" : ""}{jobResult.blocked_ads ? " · " + jobResult.blocked_ads + " iklan diblokir" : ""}</div>}
             {showResult && jobResult?.notice && <p className="field-hint">{jobResult.notice}</p>}
+            {feature === "download" && ytdlp && (
+              <div className="ytdlp-bar">
+                <div className="ytdlp-meta">
+                  <strong>Engine yt-dlp · {ytdlp.installed_version}</strong>
+                  <span>
+                    {ytdlp.update_available && ytdlp.latest_version
+                      ? `Tersedia versi ${ytdlp.latest_version}`
+                      : ytdlp.last_checked_at
+                      ? `Dicek ${ytdlp.last_checked_at}`
+                      : "Jaga engine tetap baru untuk YouTube & situs embed"}
+                  </span>
+                </div>
+                <div className="ytdlp-actions">
+                  <button
+                    type="button"
+                    className="secondary-button ytdlp-btn"
+                    onClick={checkYtdlpUpdate}
+                    disabled={checkingYtdlp || updatingYtdlp}
+                  >
+                    {checkingYtdlp ? <LoaderCircle size={13} className="spin" /> : <RefreshCw size={13} />}
+                    Cek update
+                  </button>
+                  <button
+                    type="button"
+                    className={(ytdlp.update_available ? "primary-button" : "secondary-button") + " ytdlp-btn"}
+                    onClick={runYtdlpUpdate}
+                    disabled={updatingYtdlp || checkingYtdlp}
+                  >
+                    {updatingYtdlp ? <LoaderCircle size={13} className="spin" /> : <ArrowDownToLine size={13} />}
+                    {updatingYtdlp ? "Memperbarui…" : "Perbarui"}
+                  </button>
+                </div>
+                {ytdlpNotice && <p className="ytdlp-notice">{ytdlpNotice}</p>}
+              </div>
+            )}
             <div className="privacy-note"><ShieldCheck size={15} />Hasil dan riwayat disimpan sementara di cache lokal maksimal 7 hari. Simpan salinan file hanya dengan menekan tombol unduh.</div>
           </div>
 
@@ -797,13 +1051,69 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
                 </div>
 
                 {feature === "video" && jobResult.items ? (
-                  <div className="video-batch-results">{jobResult.items.map((item, index) => <article className="video-batch-result" key={`${item.filename}-${index}`}>
+                  <div className="video-batch-results">{(jobResult.items as VideoBatchResult[]).map((item, index) => <article className="video-batch-result" key={`${item.filename}-${index}`}>
                     <b>{item.filename}</b>
                     {item.status === "completed" ? <>
                       {item.preview_key && files?.[item.preview_key] && <video className="preview-video" src={fileUrl(files[item.preview_key])} controls playsInline preload="metadata" />}
                       {item.result_key && <FileDownload file={files?.[item.result_key]} />}
                     </> : <p className="error-box">Gagal diproses: {item.error || "Kesalahan tidak diketahui."}</p>}
                   </article>)}</div>
+                ) : feature === "download" && jobResult.batch && jobResult.items && files ? (
+                  <div className="batch-download-results">
+                    {(jobResult.items as DownloadBatchResult[]).some((item) => item.status === "completed") && (
+                      <div className="batch-download-toolbar">
+                        <span>
+                          <strong>{(jobResult.items as DownloadBatchResult[]).filter((item) => item.status === "completed").length}</strong>
+                          {" / "}
+                          {jobResult.items.length} tautan berhasil diunduh
+                        </span>
+                        <button
+                          type="button"
+                          className="secondary-button"
+                          onClick={() => downloadAllBatchFiles(jobResult.items as DownloadBatchResult[], files)}
+                        >
+                          <ArrowDownToLine size={15} />Unduh Semua File
+                        </button>
+                      </div>
+                    )}
+                    {(jobResult.items as DownloadBatchResult[]).map((item) => (
+                      <article className={"batch-download-card " + (item.status === "failed" ? "is-failed" : "")} key={`${item.index}-${item.url}`}>
+                        <div className="batch-download-card-head">
+                          <div>
+                            <span className="batch-platform-pill">{item.platform}</span>
+                            {item.size ? <span className="result-meta" style={{ marginLeft: 8 }}>{formatBytes(item.size)}</span> : null}
+                            {item.blocked_ads ? <span className="batch-platform-pill" style={{ marginLeft: 6 }}>{item.blocked_ads} iklan diblokir</span> : null}
+                            <h4>{item.index}. {item.title || item.url}</h4>
+                          </div>
+                        </div>
+                        {item.status === "completed" ? (
+                          <>
+                            {item.result_key && files[item.result_key] && (
+                              <>
+                                <video className="preview-video" src={fileUrl(files[item.result_key])} controls playsInline preload="metadata" />
+                                <FileDownload file={files[item.result_key]} />
+                              </>
+                            )}
+                            {item.image_keys && item.image_keys.length > 0 && (
+                              <div className="photo-gallery">
+                                {item.image_keys.map((imgKey, idx) => files[imgKey] ? (
+                                  <article className="photo-card" key={imgKey}>
+                                    <img className="preview-image" src={fileUrl(files[imgKey])} alt={`Foto ${idx + 1}`} />
+                                    <div className="photo-card-footer">
+                                      <span>Foto {idx + 1}</span>
+                                      <a className="secondary-button" href={fileUrl(files[imgKey], true)}><ArrowDownToLine size={15} />Unduh</a>
+                                    </div>
+                                  </article>
+                                ) : null)}
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <p className="error-box" style={{ margin: 0 }}>Gagal: {item.error || "Kesalahan tidak diketahui."}</p>
+                        )}
+                      </article>
+                    ))}
+                  </div>
                 ) : feature === "video" && files?.preview ? (
                   <>
                     <video className="preview-video" src={fileUrl(files.preview)} controls playsInline preload="metadata" />

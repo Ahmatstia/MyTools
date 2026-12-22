@@ -316,6 +316,34 @@
       })
     );
 
+    const reportedVideos = new Set();
+    const scanDomVideos = () => {
+      if (!isContextAlive()) return;
+      try {
+        for (const el of document.querySelectorAll("video, video source")) {
+          const src = el.currentSrc || el.src || el.getAttribute("src") || "";
+          if (!src || !/^https?:\/\//i.test(src) || reportedVideos.has(src)) continue;
+          reportedVideos.add(src);
+          safeSendMessage({
+            type: "DOM_VIDEO_DETECTED",
+            url: src,
+            referer: location.href,
+            title: document.title || "",
+          });
+        }
+      } catch {}
+    };
+
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", scanDomVideos);
+    } else {
+      scanDomVideos();
+    }
+    setInterval(() => {
+      if (!isContextAlive()) return;
+      scanDomVideos();
+    }, 3000);
+
     if (!active) return;
 
     const startCleaning = () => {
