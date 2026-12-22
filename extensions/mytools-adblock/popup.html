@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>MyTools AdBlock</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="head">
+      <div class="brand">
+        <span class="brand-badge">🛡</span>
+        <div>
+          <h1>MyTools AdBlock</h1>
+          <p id="host-label">Memeriksa situs…</p>
+        </div>
+      </div>
+      <label class="master-switch" title="Aktifkan / matikan AdBlock secara global">
+        <input type="checkbox" id="toggle-enabled" />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <section class="hero">
+      <button type="button" id="site-power-btn" class="power-btn">
+        <span class="power-ring" id="power-ring"></span>
+        <span id="power-text">Proteksi Aktif di Situs Ini</span>
+      </button>
+    </section>
+
+    <section class="stats">
+      <div class="stat-box">
+        <span class="stat-num" id="tab-count">0</span>
+        <span class="stat-lbl">Diblokir di Tab Ini</span>
+      </div>
+      <div class="stat-box">
+        <span class="stat-num" id="total-count">0</span>
+        <span class="stat-lbl">Total Diblokir</span>
+      </div>
+    </section>
+
+    <section class="toggles">
+      <label class="row-toggle">
+        <span>Blokir Iklan &amp; Tracker</span>
+        <input type="checkbox" id="toggle-ads" />
+      </label>
+      <label class="row-toggle">
+        <span>Anti-Popunder &amp; Tab Liar</span>
+        <input type="checkbox" id="toggle-popups" />
+      </label>
+      <label class="row-toggle">
+        <span>Hapus Overlay Pembajak Klik</span>
+        <input type="checkbox" id="toggle-overlays" />
+      </label>
+    </section>
+
+    <section class="custom-block">
+      <form id="custom-form" class="custom-row">
+        <input id="custom-input" type="text" placeholder="Blokir domain kustom (mis. ads.site.com)" />
+        <button type="submit" class="btn-mini">Blokir</button>
+      </form>
+      <div id="custom-msg" class="hint"></div>
+    </section>
+
+    <section class="actions">
+      <button type="button" id="btn-download-mytools" class="btn-primary">
+        ⬇ Unduh Video Tab Ini di MyTools
+      </button>
+      <button type="button" id="btn-open-dashboard" class="btn-secondary">
+        🛡 Buka Dashboard AdBlock MyTools
+      </button>
+    </section>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

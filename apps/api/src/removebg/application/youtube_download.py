@@ -13,6 +13,7 @@ import requests
 from removebg.application.service import safe_name
 from removebg.config import OUTPUTS, prepare_dirs
 from removebg.domain import Cancelled
+from removebg.infrastructure.browser_capture import extract_media_from_page
 from removebg.infrastructure.public_network import public_proxy
 from removebg.infrastructure.youtube_video import download_video, platform_url
 
@@ -391,21 +392,74 @@ def _run_instagram_photo_download(url, output_name, progress, cancel, proxy):
         session.close()
 
 
-def run_video_download(url, platform, quality, output_name, progress, cancel: threading.Event):
+def run_video_download(
+    url,
+    platform,
+    quality,
+    output_name,
+    progress,
+    cancel: threading.Event,
+    *,
+    http_headers=None,
+    title_hint=None,
+    blocked_ads: int = 0,
+):
     prepare_dirs()
     job = OUTPUTS / uuid.uuid4().hex[:12]
     job.mkdir()
     work = job / "work"
     try:
+        clean_url = platform_url(url, platform)
         progress(0.02, f"Memeriksa video {platform}…")
-        path, title = download_video(url, platform, quality, work, progress, cancel)
+        try:
+            path, title = download_video(
+                clean_url, platform, quality, work, progress, cancel,
+                http_headers=http_headers, fallback_title=title_hint,
+            )
+        except Cancelled:
+            raise
+        except Exception as direct_error:
+            if platform != "Link umum" or http_headers:
+                raise
+            # Stage 2: Automatic headless ad-free browser extraction for embed/generic video pages
+            # (Note: many embed hosts use fake .mp4/.m3u8 extensions on HTML pages, so always fall back.)
+            shutil.rmtree(work, ignore_errors=True)
+            work.mkdir(exist_ok=True)
+            progress(0.04, "Jalur langsung tidak menemukan video. Menjalankan ekstraktor browser bebas iklan…")
+            try:
+                extracted = extract_media_from_page(clean_url, progress, cancel)
+            except Cancelled:
+                raise
+            except Exception as extract_error:
+                if cancel.is_set():
+                    raise Cancelled("Proses dibatalkan.") from extract_error
+                raise ValueError(str(extract_error)) from direct_error
+
+            blocked_ads = int(extracted.get("blocked_ads") or 0)
+            ad_note = f" · {blocked_ads} iklan/pop-up diblokir" if blocked_ads else ""
+            stream_type = extracted.get("type") or "Video"
+            progress(0.22, f"Stream ditemukan ({stream_type}{ad_note}). Mengunduh video…")
+            path, title = download_video(
+                extracted["url"],
+                "Link umum",
+                quality,
+                work,
+                progress,
+                cancel,
+                http_headers=extracted.get("headers"),
+                fallback_title=extracted.get("title") or title_hint,
+            )
+
         if cancel.is_set():
             raise Cancelled("Proses dibatalkan.")
         final = job / f"{safe_name(output_name, safe_name(title, 'video'))}{path.suffix.lower()}"
         path.replace(final)
         shutil.rmtree(work, ignore_errors=True)
         progress(1, "Unduhan selesai.")
-        return {"path": str(final), "title": title, "size": final.stat().st_size}
+        result = {"path": str(final), "title": title, "size": final.stat().st_size}
+        if blocked_ads:
+            result["blocked_ads"] = blocked_ads
+        return result
     except BaseException:
         shutil.rmtree(job, ignore_errors=True)
         raise

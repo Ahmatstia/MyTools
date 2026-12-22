@@ -18,7 +18,8 @@ export type ActiveToolId =
   | "video-studio"
   | "document-scan"
   | "presentation"
-  | "privacy-redactor";
+  | "privacy-redactor"
+  | "adblock";
 
 export function ToolNavigation({ activeTool, activeFeature, category, allNavigation = false, disabled = false, onNavigate }: {
   activeTool?: ActiveToolId;

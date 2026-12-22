@@ -36,7 +36,8 @@ from removebg.application.youtube_download import run_instagram_photo_download, 
 from removebg.config import OUTPUTS, PORT, ROOT, prepare_dirs
 from removebg.domain import Cancelled
 from removebg.infrastructure.media import inspect_video, read_photo
-from removebg.infrastructure.browser_capture import run_browser_capture
+from removebg.infrastructure.adblock_engine import adblock_engine
+from removebg.infrastructure.browser_capture import run_browser_capture, run_safe_browser
 from removebg.modules.decision_support.presentation.router import router as decision_support_router
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,7 @@ uploads = {}
 writing_uploads = set()
 next_upload_sweep = 0.0
 media_captures = {}
+safe_browsers = {}
 state_lock = threading.Lock()
 scan_preview_lock = threading.Lock()
 work_lock = threading.Lock()
@@ -601,11 +603,24 @@ def run_job(job, payload):
                         files = {"result": register_file(job, "result", result["path"], Path(result["path"]).name, inline=True)}
                         metadata = {"title": result["title"], "size": result["size"]}
                 else:
+                    captured_headers = None
+                    title_hint = None
+                    capture_blocked_ads = 0
+                    capture_id = str(payload.get("capture_id") or "").strip()
+                    if platform == "Link umum" and capture_id:
+                        cap = media_captures.get(capture_id) or safe_browsers.get(capture_id)
+                        if cap:
+                            captured_headers = (cap.get("candidate_headers") or {}).get(url)
+                            title_hint = cap.get("page_title") or None
+                            capture_blocked_ads = int(cap.get("blocked_ads") or 0) + int(cap.get("blocked_popups") or 0)
                     result = run_video_download(
                         url, platform, payload.get("quality", "Terbaik"), payload.get("name", ""), progress, cancel,
+                        http_headers=captured_headers, title_hint=title_hint, blocked_ads=capture_blocked_ads,
                     )
                     files = {"result": register_file(job, "result", result["path"], Path(result["path"]).name, inline=True)}
                     metadata = {"title": result["title"], "size": result["size"]}
+                    if result.get("blocked_ads"):
+                        metadata["blocked_ads"] = result["blocked_ads"]
             elif kind == "subtitle":
                 if payload["operation"] == "transcribe":
                     result = generate_subtitles(item, payload["language"], cancel, progress)
@@ -1066,6 +1081,10 @@ def run_media_capture(capture_id, url):
         capture.update(state="failed", message=str(error))
 
 
+def public_media_capture(capture):
+    return {key: value for key, value in capture.items() if key not in {"cancel", "candidate_headers"}}
+
+
 @app.post("/api/media-captures")
 def create_media_capture(url: str = Form(...)):
     from removebg.infrastructure.youtube_video import platform_url
@@ -1078,13 +1097,16 @@ def create_media_capture(url: str = Form(...)):
     capture = {
         "id": capture_id,
         "state": "queued",
-        "message": "Menyiapkan browser sementara…",
+        "message": "Menyiapkan browser sementara (pemblokir iklan aktif)…",
         "candidates": [],
+        "candidate_headers": {},
+        "blocked_ads": 0,
+        "page_title": "",
         "cancel": threading.Event(),
     }
     media_captures[capture_id] = capture
     threading.Thread(target=run_media_capture, args=(capture_id, clean_url), daemon=True).start()
-    return {key: value for key, value in capture.items() if key not in {"cancel"}}
+    return public_media_capture(capture)
 
 
 @app.get("/api/media-captures/{capture_id}")
@@ -1092,7 +1114,7 @@ def get_media_capture(capture_id: str):
     capture = media_captures.get(capture_id)
     if not capture:
         raise HTTPException(status_code=404, detail="Sesi deteksi tidak ditemukan.")
-    return {key: value for key, value in capture.items() if key not in {"cancel"}}
+    return public_media_capture(capture)
 
 
 @app.delete("/api/media-captures/{capture_id}")
@@ -1101,6 +1123,117 @@ def stop_media_capture(capture_id: str):
     if capture:
         capture["cancel"].set()
         capture.update(state="cancelled", message="Sesi browser ditutup.")
+    return {"ok": True}
+
+
+def run_safe_browser_task(session_id: str, url: str):
+    session = safe_browsers[session_id]
+    try:
+        run_safe_browser(url, session, session["cancel"])
+    except Exception as error:
+        logger.info("Safe browser session failed: %s", error)
+        session.update(state="failed", message=str(error))
+
+
+@app.get("/api/adblock/config")
+def get_adblock_config():
+    return adblock_engine.get_public_config()
+
+
+@app.post("/api/adblock/config")
+async def update_adblock_config(request: Request):
+    try:
+        body = await request.json()
+    except Exception as error:
+        raise HTTPException(400, "Data pengaturan AdBlock tidak valid.") from error
+    try:
+        return adblock_engine.update_config(body)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+
+
+@app.post("/api/adblock/lists/sync")
+async def sync_adblock_lists(request: Request):
+    source_ids = None
+    try:
+        raw = await request.body()
+        if raw.strip():
+            body = json.loads(raw)
+            if isinstance(body, dict) and isinstance(body.get("sources"), list):
+                source_ids = [str(s) for s in body["sources"]]
+    except Exception:
+        pass
+    try:
+        return await run_in_threadpool(adblock_engine.sync_community_lists, source_ids)
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+
+
+@app.post("/api/adblock/test-url")
+async def test_adblock_url(request: Request):
+    try:
+        body = await request.json()
+    except Exception as error:
+        raise HTTPException(400, "Format permintaan tidak valid.") from error
+    test_url = str((body or {}).get("url") or "").strip()
+    page_host = str((body or {}).get("page_host") or "").strip()
+    if not test_url:
+        raise HTTPException(400, "Masukkan URL atau domain yang ingin diuji.")
+    if "://" not in test_url:
+        test_url = "https://" + test_url
+    blocked, reason = adblock_engine.should_block_url(test_url, page_host)
+    return {"url": test_url, "blocked": blocked, "reason": reason or "allowed"}
+
+
+@app.post("/api/adblock/extension/export")
+def export_adblock_extension():
+    try:
+        return adblock_engine.export_extension_rules()
+    except Exception as error:
+        raise HTTPException(500, f"Gagal mengekspor aturan ekstensi: {error}") from error
+
+
+@app.post("/api/adblock/browser")
+def create_safe_browser(url: str = Form(...)):
+    from removebg.infrastructure.youtube_video import platform_url
+
+    try:
+        clean_url = platform_url(url, "Link umum")
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    session_id = uuid.uuid4().hex
+    session = {
+        "id": session_id,
+        "state": "queued",
+        "message": "Menyiapkan browser aman bebas iklan…",
+        "current_url": clean_url,
+        "page_title": "",
+        "blocked_ads": 0,
+        "blocked_popups": 0,
+        "recent_blocked": [],
+        "candidates": [],
+        "candidate_headers": {},
+        "cancel": threading.Event(),
+    }
+    safe_browsers[session_id] = session
+    threading.Thread(target=run_safe_browser_task, args=(session_id, clean_url), daemon=True).start()
+    return public_media_capture(session)
+
+
+@app.get("/api/adblock/browser/{session_id}")
+def get_safe_browser(session_id: str):
+    session = safe_browsers.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Sesi browser aman tidak ditemukan.")
+    return public_media_capture(session)
+
+
+@app.delete("/api/adblock/browser/{session_id}")
+def stop_safe_browser(session_id: str):
+    session = safe_browsers.get(session_id)
+    if session:
+        session["cancel"].set()
+        session.update(state="closed", message="Sesi browser aman ditutup.")
     return {"ok": True}
 
 

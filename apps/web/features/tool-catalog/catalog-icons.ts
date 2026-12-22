@@ -23,6 +23,7 @@ const ICONS: Record<string, LucideIcon> = {
   video: Clapperboard,
   transcription: Mic,
   download: ArrowDownToLine,
+  adblock: ShieldCheck,
   analysis: ChartNoAxesCombined,
   scraping: Database,
   "video-trim": Scissors,

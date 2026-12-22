@@ -39,13 +39,20 @@ type Job = {
   finished_at?: number | null;
   progress_updated_at?: number;
   result?: {
-    title?: string; text?: string; words?: number; sentences?: number; size?: number; images?: number; notice?: string; source_type?: "file" | "youtube";
+    title?: string; text?: string; words?: number; sentences?: number; size?: number; images?: number; blocked_ads?: number; notice?: string; source_type?: "file" | "youtube";
     report?: { frames: number; processed_seconds: number };
     items?: VideoBatchResult[];
     files: Record<string, FileResult>;
   } | null;
 };
-type MediaCapture = { id: string; state: string; message: string; candidates: { url: string; type: string; status: number }[] };
+type MediaCapture = {
+  id: string;
+  state: string;
+  message: string;
+  blocked_ads?: number;
+  page_title?: string;
+  candidates: { url: string; type: string; status: number; size?: number }[];
+};
 
 const MAX_VIDEO_BATCH = 10;
 const FEATURES: { id: Feature; label: string }[] = [
@@ -123,11 +130,28 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
   const busy = !ready || working;
   const [error, setError] = useState("");
   const [showResult, setShowResult] = useState(false);
+  const [capturedSource, setCapturedSource] = useState<{ captureId: string; url: string } | null>(null);
   const [mediaCapture, setMediaCapture] = useState<MediaCapture | null>(null);
   const [captureElapsed, setCaptureElapsed] = useState(0);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    if (initialTool === "download") {
+      const requestedUrl = params.get("url");
+      const requestedPlatform = params.get("platform");
+      const requestedCapture = params.get("capture_id");
+      if (requestedPlatform && ["YouTube", "Instagram", "TikTok", "Twitter/X", "Link umum"].includes(requestedPlatform)) {
+        setPlatform(requestedPlatform);
+      } else if (requestedUrl) {
+        setPlatform("Link umum");
+      }
+      if (requestedUrl) {
+        setDownloadUrl(requestedUrl);
+        if (requestedCapture) {
+          setCapturedSource({ captureId: requestedCapture, url: requestedUrl });
+        }
+      }
+    }
     const requestedJob = params.get("job");
     if (requestedJob) {
       const current = ++restoreVersion.current;
@@ -335,7 +359,16 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
         payload = { kind: feature, url: youtubeUrl, language, name };
       }
     } else {
-      payload = { kind: "download", url: downloadUrl, platform, quality: downloadQuality, name };
+      payload = {
+        kind: "download",
+        url: downloadUrl,
+        platform,
+        quality: downloadQuality,
+        name,
+        ...(platform === "Link umum" && capturedSource && capturedSource.url === downloadUrl
+          ? { capture_id: capturedSource.captureId }
+          : {}),
+      };
     }
     setBusy(true);
     try {
@@ -356,7 +389,7 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
     if (job) await apiFetch(API + "/api/jobs/" + job.id + "/cancel", { method: "POST" }).catch(() => {});
   }
   async function openMediaCapture() {
-    setError(""); setJob(null);
+    setError(""); setJob(null); setCapturedSource(null);
     if (mediaCapture) apiFetch(API + "/api/media-captures/" + mediaCapture.id, { method: "DELETE" }).catch(() => {});
     try {
       const form = new FormData(); form.append("url", downloadUrl);
@@ -367,7 +400,11 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
     }
   }
   function useCapturedMedia(url: string) {
-    if (mediaCapture) apiFetch(API + "/api/media-captures/" + mediaCapture.id, { method: "DELETE" }).catch(() => {});
+    const captureId = mediaCapture?.id;
+    if (captureId) {
+      apiFetch(API + "/api/media-captures/" + captureId, { method: "DELETE" }).catch(() => {});
+      setCapturedSource({ captureId, url });
+    }
     setDownloadUrl(url); setMediaCapture(null); setError("");
   }
   const currentFeature = FEATURES.find((item) => item.id === feature)!;
@@ -451,9 +488,9 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
             </>}
 
             {feature === "download" && <>
-              <div className="field"><label className="field-label" htmlFor="platform">Platform</label><select id="platform" className="control select-control" value={platform} onChange={(event) => { if (mediaCapture) apiFetch(API + "/api/media-captures/" + mediaCapture.id, { method: "DELETE" }).catch(() => {}); setMediaCapture(null); setPlatform(event.target.value); }}>{["YouTube", "Instagram", "TikTok", "Twitter/X", "Link umum"].map((item) => <option key={item}>{item}</option>)}</select></div>
-              <div className="field"><label className="field-label" htmlFor="download-url">Tautan video atau posting foto</label><input id="download-url" className="control" type="url" value={downloadUrl} onChange={(event) => setDownloadUrl(event.target.value)} placeholder={platform === "Instagram" ? "Tempel tautan posting atau reel Instagram" : platform === "TikTok" ? "Tempel tautan video atau foto TikTok" : platform === "Link umum" ? "Tempel tautan halaman video atau file video langsung" : "Tempel tautan video"} /><p className="field-hint">{platform === "Instagram" ? "Posting foto dan carousel ditampilkan per foto; tautan reel/video tetap diunduh sebagai video." : platform === "TikTok" ? "Posting foto ditampilkan per foto. Video memakai TikWM tanpa login, lalu diubah ke H.264 MP4 agar kompatibel di Windows. URL publik video dikirim ke TikWM." : platform === "Link umum" ? "Mencoba halaman video dan tautan file langsung dari website publik. Website dengan DRM, login wajib, atau proteksi khusus mungkin tidak dapat diunduh." : "Tempel tautan video publik dari platform yang dipilih."}</p>
-                {platform === "Link umum" && <><button type="button" className="secondary-button" onClick={openMediaCapture} disabled={!downloadUrl.trim()}><ExternalLink size={15} />Buka halaman &amp; deteksi video</button>{mediaCapture && <div className="capture-panel" aria-live="polite"><p className="field-hint">{mediaCapture.message}</p>{!(["failed", "cancelled"].includes(mediaCapture.state)) && <button type="button" className="text-button" onClick={() => { apiFetch(API + "/api/media-captures/" + mediaCapture.id, { method: "DELETE" }).catch(() => {}); setMediaCapture(null); }}>Tutup browser</button>}{mediaCapture.candidates.map((candidate, index) => <div className="capture-candidate" key={candidate.url}><span>{candidate.type || "Sumber media"} · {index + 1}</span><button type="button" className="text-button" onClick={() => useCapturedMedia(candidate.url)}>Gunakan sumber ini</button><code>{candidate.url}</code></div>)}</div>}</>}
+              <div className="field"><label className="field-label" htmlFor="platform">Platform</label><select id="platform" className="control select-control" value={platform} onChange={(event) => { if (mediaCapture) apiFetch(API + "/api/media-captures/" + mediaCapture.id, { method: "DELETE" }).catch(() => {}); setMediaCapture(null); setCapturedSource(null); setPlatform(event.target.value); }}>{["YouTube", "Instagram", "TikTok", "Twitter/X", "Link umum"].map((item) => <option key={item}>{item}</option>)}</select></div>
+              <div className="field"><label className="field-label" htmlFor="download-url">Tautan video atau posting foto</label><input id="download-url" className="control" type="url" value={downloadUrl} onChange={(event) => { const next = event.target.value; setDownloadUrl(next); if (capturedSource && capturedSource.url !== next) setCapturedSource(null); }} placeholder={platform === "Instagram" ? "Tempel tautan posting atau reel Instagram" : platform === "TikTok" ? "Tempel tautan video atau foto TikTok" : platform === "Link umum" ? "Tempel tautan halaman video, embed, atau file video langsung" : "Tempel tautan video"} /><p className="field-hint">{platform === "Instagram" ? "Posting foto dan carousel ditampilkan per foto; tautan reel/video tetap diunduh sebagai video." : platform === "TikTok" ? "Posting foto ditampilkan per foto. Video memakai TikWM tanpa login, lalu diubah ke H.264 MP4 agar kompatibel di Windows. URL publik video dikirim ke TikWM." : platform === "Link umum" ? "Otomatis memblokir iklan/pop-up dan mengekstrak stream MP4/HLS dari halaman embed maupun tautan video publik. Situs dengan DRM, CAPTCHA, atau login wajib tetap perlu ditangani manual." : "Tempel tautan video publik dari platform yang dipilih."}</p>
+                {platform === "Link umum" && <><button type="button" className="secondary-button" onClick={openMediaCapture} disabled={!downloadUrl.trim()}><ExternalLink size={15} />Buka halaman &amp; deteksi video (Bebas iklan)</button>{mediaCapture && <div className="capture-panel" aria-live="polite"><p className="field-hint">{mediaCapture.message}{mediaCapture.blocked_ads ? ` · ${mediaCapture.blocked_ads} iklan/pop-up diblokir` : ""}</p>{!(["failed", "cancelled"].includes(mediaCapture.state)) && <button type="button" className="text-button" onClick={() => { apiFetch(API + "/api/media-captures/" + mediaCapture.id, { method: "DELETE" }).catch(() => {}); setMediaCapture(null); }}>Tutup browser</button>}{mediaCapture.candidates.map((candidate, index) => <div className="capture-candidate" key={candidate.url}><span>{candidate.type || "Sumber media"} · {index + 1}</span><button type="button" className="text-button" onClick={() => useCapturedMedia(candidate.url)}>Gunakan sumber ini</button><code>{candidate.url}</code></div>)}</div>}</>}
               </div>
               {platform !== "TikTok" && <div className="field"><label className="field-label">Kualitas</label><div className="choice-row">{["Terbaik", "1080p", "720p"].map((value) => <label className="choice" key={value}><input type="radio" checked={downloadQuality === value} onChange={() => setDownloadQuality(value)} />{value}</label>)}</div></div>}
               <div className="field"><label className="field-label" htmlFor="download-name">Nama file (opsional)</label><input id="download-name" className="control" value={name} onChange={(event) => setName(event.target.value)} placeholder="otomatis dari judul video" /></div>
@@ -466,7 +503,7 @@ export default function MediaWorkspacePage({ initialTool }: { initialTool: Media
               {currentJobActive && <button className="danger-button" type="button" onClick={cancelJob} aria-label="Batalkan proses"><X size={16} /></button>}
             </div>
             {error && job?.state !== "failed" && <div className="error-box" role="alert">{error}</div>}
-            {showResult && jobResult && <div className="success-box"><Check size={14} style={{ verticalAlign: "-3px", marginRight: 5 }} />{job?.state === "cancelled" ? "Dibatalkan · hasil sebagian" : job?.state === "failed" ? "Gagal" : job?.state === "partial" ? "Sebagian selesai" : "Selesai"}{jobResult.items ? ` · ${jobResult.items.filter((item) => item.status === "completed").length}/${jobResult.items.length} video berhasil` : jobResult.title ? " · " + jobResult.title : ""}{jobResult.words ? " · " + jobResult.words + " kata" : ""}{jobResult.images ? " · " + jobResult.images + " foto" : ""}</div>}
+            {showResult && jobResult && <div className="success-box"><Check size={14} style={{ verticalAlign: "-3px", marginRight: 5 }} />{job?.state === "cancelled" ? "Dibatalkan · hasil sebagian" : job?.state === "failed" ? "Gagal" : job?.state === "partial" ? "Sebagian selesai" : "Selesai"}{jobResult.items ? ` · ${jobResult.items.filter((item) => item.status === "completed").length}/${jobResult.items.length} video berhasil` : jobResult.title ? " · " + jobResult.title : ""}{jobResult.words ? " · " + jobResult.words + " kata" : ""}{jobResult.images ? " · " + jobResult.images + " foto" : ""}{jobResult.blocked_ads ? " · " + jobResult.blocked_ads + " iklan diblokir" : ""}</div>}
             {showResult && jobResult?.notice && <p className="field-hint">{jobResult.notice}</p>}
             <div className="privacy-note"><ShieldCheck size={15} />Hasil dan riwayat disimpan sementara di cache lokal maksimal 7 hari. Simpan salinan file hanya dengan menekan tombol unduh.</div>
           </div>

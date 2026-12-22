@@ -350,3 +350,143 @@ def test_tiktok_media_url_must_use_https_cdn(url):
 
 def test_tiktok_media_url_accepts_tiktok_cdn_subdomain():
     assert youtube_download._is_tiktok_cdn_url("https://v16m.tiktokcdn-us.com/video.mp4")
+
+
+@pytest.mark.parametrize("ad_url", [
+    "https://googleads.g.doubleclick.net/pagead/ads",
+    "https://ve.samletfalco.com/r2ZFo1QowXYGy0Q5G/121024",
+    "https://738f74658a.c101f81619.com/f0f80e0ab8f41c5a7ba953da6906ef8b.js",
+    "https://cdn.exoclick.com/ads.js",
+    "https://randomads.example/vast.xml",
+])
+def test_ad_blocker_flags_ad_and_popunder_urls(ad_url):
+    assert browser_capture.is_ad_or_tracker_url(ad_url, "serverhoss.com")
+
+
+@pytest.mark.parametrize("safe_url", [
+    "https://serverhoss.com/stream.php?id=abc",
+    "https://mp4-10.overfetch.video/s/token/12345/i/clip",
+    "https://cdnjs.cloudflare.com/ajax/libs/jquery/3.5.1/jquery.min.js",
+])
+def test_ad_blocker_preserves_video_and_player_urls(safe_url):
+    assert not browser_capture.is_ad_or_tracker_url(safe_url, "serverhoss.com")
+
+
+def test_hls_classifier_distinguishes_master_media_and_drm():
+    master = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\n720p.m3u8\n"
+    media = b"#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg0.ts\n"
+    drm = b"#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://widevine\"\n#EXTINF:6.0,\nseg0.ts\n"
+
+    assert browser_capture._classify_hls_body(master)["kind"] == "hls_master"
+    assert browser_capture._classify_hls_body(master)["drm"] is False
+    assert browser_capture._classify_hls_body(media)["kind"] == "hls_media"
+    assert browser_capture._classify_hls_body(drm)["drm"] is True
+    assert browser_capture._classify_hls_body(b"<html>not hls</html>") is None
+
+
+def test_sanitize_download_headers_filters_unsafe_and_disallowed_headers():
+    cleaned = browser_capture.sanitize_download_headers({
+        "referer": "https://serverhoss.com/",
+        "User-Agent": "Mozilla/5.0",
+        "X-Evil": "drop-me",
+        "Cookie": "a=1\r\nInjected: bad",
+        "Origin": "https://serverhoss.com",
+    })
+    assert cleaned == {
+        "Referer": "https://serverhoss.com/",
+        "User-Agent": "Mozilla/5.0",
+        "Origin": "https://serverhoss.com",
+    }
+
+
+def test_generic_link_falls_back_to_headless_adfree_extractor_with_headers(tmp_path, monkeypatch):
+    output_dir = tmp_path / "outputs"
+    monkeypatch.setattr(youtube_download, "OUTPUTS", output_dir)
+    monkeypatch.setattr(youtube_download, "prepare_dirs", lambda: output_dir.mkdir(parents=True, exist_ok=True))
+
+    download_calls = []
+
+    def fake_download_video(url, platform, quality, folder, progress, cancel, http_headers=None, fallback_title=None):
+        download_calls.append({"url": url, "headers": http_headers, "title": fallback_title})
+        if len(download_calls) == 1:
+            raise ValueError("Unsupported URL")
+        folder.mkdir(parents=True, exist_ok=True)
+        out = folder / "video.mp4"
+        out.write_bytes(b"mp4-video-data")
+        return out, fallback_title or "Video"
+
+    def fake_extract(url, progress, cancel):
+        assert url == "https://embed.example/e/abc123"
+        return {
+            "url": "https://cdn.example/stream/abc123",
+            "type": "Video MP4 · 5.5 MB",
+            "headers": {"Referer": "https://embed.example/", "User-Agent": "Mozilla/5.0"},
+            "title": "Demo Embed Clip",
+            "blocked_ads": 9,
+        }
+
+    monkeypatch.setattr(youtube_download, "download_video", fake_download_video)
+    monkeypatch.setattr(youtube_download, "extract_media_from_page", fake_extract)
+
+    result = youtube_download.run_video_download(
+        "https://embed.example/e/abc123",
+        "Link umum",
+        "Terbaik",
+        "",
+        lambda *_: None,
+        threading.Event(),
+    )
+
+    assert len(download_calls) == 2
+    assert download_calls[1]["url"] == "https://cdn.example/stream/abc123"
+    assert download_calls[1]["headers"] == {"Referer": "https://embed.example/", "User-Agent": "Mozilla/5.0"}
+    assert result["title"] == "Demo Embed Clip"
+    assert result["blocked_ads"] == 9
+    assert Path(result["path"]).read_bytes() == b"mp4-video-data"
+
+
+def test_generic_link_with_fake_mp4_html_extension_still_falls_back_to_extractor(tmp_path, monkeypatch):
+    output_dir = tmp_path / "outputs"
+    monkeypatch.setattr(youtube_download, "OUTPUTS", output_dir)
+    monkeypatch.setattr(youtube_download, "prepare_dirs", lambda: output_dir.mkdir(parents=True, exist_ok=True))
+
+    calls = []
+
+    def fake_download_video(url, platform, quality, folder, progress, cancel, http_headers=None, fallback_title=None):
+        calls.append(url)
+        if len(calls) == 1:
+            raise ValueError("Unsupported URL: https://cdn3.videy.example/5a4aa6d5.mp4")
+        folder.mkdir(parents=True, exist_ok=True)
+        out = folder / "video.mp4"
+        out.write_bytes(b"real-video-bytes")
+        return out, fallback_title or "Video"
+
+    monkeypatch.setattr(youtube_download, "download_video", fake_download_video)
+    monkeypatch.setattr(
+        youtube_download,
+        "extract_media_from_page",
+        lambda url, progress, cancel: {
+            "url": "https://cdn2.real.example/be4qbt5x1.mp4",
+            "type": "Video MP4 · 73.5 MB",
+            "headers": {"Referer": "https://cdn3.videy.example/"},
+            "title": "Real Videy Clip",
+            "blocked_ads": 2,
+        },
+    )
+
+    result = youtube_download.run_video_download(
+        "https://cdn3.videy.example/5a4aa6d5.mp4",
+        "Link umum",
+        "Terbaik",
+        "",
+        lambda *_: None,
+        threading.Event(),
+    )
+
+    assert calls == [
+        "https://cdn3.videy.example/5a4aa6d5.mp4",
+        "https://cdn2.real.example/be4qbt5x1.mp4",
+    ]
+    assert result["title"] == "Real Videy Clip"
+    assert result["blocked_ads"] == 2
+    assert Path(result["path"]).read_bytes() == b"real-video-bytes"
