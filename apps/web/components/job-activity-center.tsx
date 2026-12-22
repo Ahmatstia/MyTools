@@ -33,19 +33,31 @@ export function JobActivityCenter() {
     let mounted = true;
     let initialized = false;
     let timer: number;
+    let failures = 0;
     const refresh = async () => {
+      let nextDelay = 5000;
       try {
         const response = await apiFetch(API + "/api/jobs", { cache: "no-store" });
         if (response.ok) {
+          failures = 0;
           const data: { jobs: JobSummary[] } = await response.json();
+          const list = Array.isArray(data.jobs) ? data.jobs : [];
           if (mounted) {
-            setJobs(data.jobs);
-            if (!initialized && data.jobs.some((job) => job.state === "queued" || job.state === "running" || job.message.includes("Backend dimulai ulang"))) setOpen(true);
+            setJobs(list);
+            const active = list.some((job) => job.state === "queued" || job.state === "running");
+            if (!initialized && (active || list.some((job) => job.message.includes("Backend dimulai ulang")))) setOpen(true);
             initialized = true;
+            nextDelay = active ? 1500 : 5000;
           }
+        } else {
+          failures = Math.min(failures + 1, 4);
+          nextDelay = Math.min(30000, 5000 * 2 ** (failures - 1));
         }
-      } catch { }
-      if (mounted) timer = window.setTimeout(refresh, 1500);
+      } catch {
+        failures = Math.min(failures + 1, 4);
+        nextDelay = Math.min(30000, 5000 * 2 ** (failures - 1));
+      }
+      if (mounted) timer = window.setTimeout(refresh, nextDelay);
     };
     refresh();
     return () => { mounted = false; window.clearTimeout(timer); };

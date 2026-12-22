@@ -15,7 +15,7 @@ from removebg.config import OUTPUTS, prepare_dirs
 from removebg.domain import Cancelled
 from removebg.infrastructure.browser_capture import extract_media_from_page
 from removebg.infrastructure.public_network import public_proxy
-from removebg.infrastructure.youtube_video import download_video, platform_url
+from removebg.infrastructure.youtube_video import UniversalExtractionError, download_video, platform_url
 
 _INSTAGRAM_POLARIS_POST_QUERY = "27130156389949648"
 _INSTAGRAM_LSD_PATTERN = r'\["LSD",\[\],\{"token":"([^"]+)"'
@@ -403,6 +403,7 @@ def run_video_download(
     http_headers=None,
     title_hint=None,
     blocked_ads: int = 0,
+    referer: str | None = None,
 ):
     prepare_dirs()
     job = OUTPUTS / uuid.uuid4().hex[:12]
@@ -411,15 +412,19 @@ def run_video_download(
     try:
         clean_url = platform_url(url, platform)
         progress(0.02, f"Memeriksa video {platform}…")
+        merged_headers = dict(http_headers or {})
+        if referer and "Referer" not in merged_headers and "referer" not in merged_headers:
+            merged_headers["Referer"] = referer
         try:
             path, title = download_video(
                 clean_url, platform, quality, work, progress, cancel,
-                http_headers=http_headers, fallback_title=title_hint,
+                http_headers=merged_headers or None, fallback_title=title_hint,
+                referer=referer,
             )
-        except Cancelled:
+        except (Cancelled, UniversalExtractionError):
             raise
         except Exception as direct_error:
-            if platform != "Link umum" or http_headers:
+            if platform != "Link umum" or merged_headers:
                 raise
             # Stage 2: Automatic headless ad-free browser extraction for embed/generic video pages
             # (Note: many embed hosts use fake .mp4/.m3u8 extensions on HTML pages, so always fall back.)

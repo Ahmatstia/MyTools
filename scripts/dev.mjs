@@ -1,17 +1,36 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { createServer } from "node:http";
+import { delimiter, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
-const python = resolve(root, ".venv", "Scripts", "python.exe");
 const webRoot = resolve(root, "apps", "web");
-const next = resolve(webRoot, "node_modules", "next", "dist", "bin", "next");
+const apiSrc = resolve(root, "apps", "api", "src");
 
-if (!existsSync(python)) throw new Error("Jalankan setup.ps1 terlebih dahulu untuk memasang backend Python.");
-if (!existsSync(next)) throw new Error("Frontend belum dipasang. Jalankan npm ci --prefix apps/web terlebih dahulu.");
+const pythonCandidates = [
+  resolve(root, ".venv", "Scripts", "python.exe"),
+  resolve(root, ".venv", "bin", "python"),
+  resolve(root, ".venv", "bin", "python3"),
+];
+const python = pythonCandidates.find((candidate) => existsSync(candidate)) ?? null;
+
+const nextCandidates = [
+  resolve(webRoot, "node_modules", "next", "dist", "bin", "next"),
+  resolve(root, "node_modules", "next", "dist", "bin", "next"),
+];
+const next = nextCandidates.find((candidate) => existsSync(candidate)) ?? null;
+
+if (!next) {
+  throw new Error("Frontend belum dipasang. Jalankan npm install terlebih dahulu.");
+}
+
+const host = process.env.HOST || (process.platform === "win32" ? "127.0.0.1" : "0.0.0.0");
+const port = process.env.PORT || "3000";
+const apiPort = Number(process.env.MYTOOLS_PORT || "7860");
 
 let backend;
+let standbyApi;
 let frontend;
 let stopping = false;
 
@@ -20,52 +39,154 @@ function stop(code = 0) {
   stopping = true;
   frontend?.kill();
   backend?.kill();
+  standbyApi?.close();
   setTimeout(() => process.exit(code), 500).unref();
 }
 
 process.on("SIGINT", () => stop(0));
 process.on("SIGTERM", () => stop(0));
-async function waitForApi() {
-  const deadline = Date.now() + 120_000;
+
+async function isApiHealthy(timeoutMs = 800) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${apiPort}/api/health`, {
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function waitForApi(timeoutMs = 120_000) {
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (stopping || (backend && backend.exitCode !== null)) return false;
-    try {
-      const response = await fetch("http://127.0.0.1:7860/api/health", { signal: AbortSignal.timeout(1000) });
-      if (response.ok) return true;
-    } catch {}
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    if (await isApiHealthy(1000)) return true;
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 500));
   }
   return false;
 }
 
-try {
-  const existing = await fetch("http://127.0.0.1:7860/api/health", { signal: AbortSignal.timeout(800) });
-  if (existing.ok) console.log("Menggunakan API Python yang sudah berjalan.");
-  else throw new Error("API belum aktif.");
-} catch {
+function sendJson(res, statusCode, payload, headOnly = false) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "Content-Length": Buffer.byteLength(body),
+  });
+  res.end(headOnly ? undefined : body);
+}
+
+function startStandbyApi() {
+  return new Promise((resolvePromise) => {
+    const server = createServer((req, res) => {
+      const method = (req.method || "GET").toUpperCase();
+      const headOnly = method === "HEAD";
+      const pathname = new URL(req.url || "/", `http://127.0.0.1:${apiPort}`).pathname;
+
+      if (method === "GET" || headOnly) {
+        if (pathname === "/api/health") {
+          return sendJson(
+            res,
+            200,
+            {
+              status: "ok",
+              backend: "standby",
+              message: "Backend Python lokal belum aktif di lingkungan pratinjau ini.",
+            },
+            headOnly
+          );
+        }
+        if (pathname === "/api/jobs") {
+          return sendJson(res, 200, { jobs: [] }, headOnly);
+        }
+        if (pathname === "/api/languages") {
+          return sendJson(
+            res,
+            200,
+            {
+              languages: ["auto", "id", "en", "ms", "ja", "ko", "zh", "ar", "es", "fr", "de"],
+            },
+            headOnly
+          );
+        }
+        if (pathname === "/api/v1/decision-support/categories") {
+          return sendJson(res, 200, { categories: [] }, headOnly);
+        }
+        if (pathname === "/api/v1/decision-support/products") {
+          return sendJson(res, 200, { products: [], total: 0, has_more: false }, headOnly);
+        }
+        if (pathname === "/api/v1/decision-support/model") {
+          return sendJson(
+            res,
+            200,
+            {
+              ready: false,
+              evaluation: null,
+              message: "Backend Python lokal belum aktif di lingkungan pratinjau ini.",
+              categories: [],
+            },
+            headOnly
+          );
+        }
+      }
+
+      return sendJson(
+        res,
+        503,
+        {
+          detail:
+            "Backend Python lokal belum aktif di lingkungan pratinjau ini. Jalankan setup.ps1 lalu run.bat di komputer lokal untuk memproses file.",
+        },
+        headOnly
+      );
+    });
+
+    server.on("error", (error) => {
+      console.warn(`Standby API pada 127.0.0.1:${apiPort} tidak dapat dimulai:`, error.message);
+      resolvePromise(null);
+    });
+
+    server.listen(apiPort, "127.0.0.1", () => {
+      console.log(`Standby API lokal aktif pada http://127.0.0.1:${apiPort} (tanpa .venv Python).`);
+      resolvePromise(server);
+    });
+  });
+}
+
+if (await isApiHealthy(800)) {
+  console.log("Menggunakan API Python yang sudah berjalan.");
+} else if (python) {
+  const pythonPath = process.env.PYTHONPATH
+    ? `${apiSrc}${delimiter}${process.env.PYTHONPATH}`
+    : apiSrc;
   backend = spawn(python, ["-m", "removebg.api"], {
     cwd: root,
-    env: { ...process.env, MYTOOLS_OPEN_BROWSER: "0" },
+    env: { ...process.env, PYTHONPATH: pythonPath, MYTOOLS_OPEN_BROWSER: "0" },
     stdio: "inherit",
     windowsHide: true,
   });
   backend.on("error", (error) => {
     console.error("Backend Python gagal dijalankan:", error.message);
-    stop(1);
   });
   backend.on("exit", (code) => {
-    if (!stopping) {
-      console.error("Backend Python berhenti.");
-      stop(code || 1);
+    if (!stopping && frontend) {
+      console.error(`Backend Python berhenti (kode ${code ?? 0}).`);
     }
   });
+
+  const apiReady = await waitForApi(process.platform === "win32" ? 120_000 : 15_000);
+  if (!apiReady) {
+    console.warn("API Python belum siap; mengaktifkan standby API untuk pratinjau Next.js.");
+    standbyApi = await startStandbyApi();
+  }
+} else {
+  console.log("Backend Python (.venv) tidak ditemukan; menjalankan server frontend Next.js.");
+  standbyApi = await startStandbyApi();
 }
 
-if (!(await waitForApi())) {
-  console.error("API Python tidak siap. Periksa konfigurasi atau log aplikasi.");
-  stop(1);
-} else {
-  frontend = spawn(process.execPath, [next, "dev", "--hostname", "127.0.0.1"], {
+if (!stopping) {
+  frontend = spawn(process.execPath, [next, "dev", "--hostname", host, "--port", port], {
     cwd: webRoot,
     stdio: "inherit",
     windowsHide: true,

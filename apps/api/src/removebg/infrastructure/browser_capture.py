@@ -291,8 +291,6 @@ def is_likely_ad_video(url: str, size_bytes: int | None = None) -> bool:
     lower = str(url or "").lower()
     if any(keyword in lower for keyword in AD_VIDEO_KEYWORDS):
         return True
-    if size_bytes is not None and 0 < size_bytes < 120_000 and not lower.endswith(".m3u8"):
-        return True
     return False
 
 
@@ -344,7 +342,9 @@ def _score_direct_video(media_type: str, path: str, size_bytes: int | None) -> t
             return label, 86
         if size_bytes >= 250 * 1024:
             return label, 70
-        return label, 25
+        if size_bytes >= 120 * 1024:
+            return label, 35
+        return label, 15
     return label, 72
 
 
@@ -706,9 +706,15 @@ def _make_sniffer(context, candidates: dict, candidate_headers: dict, state_box:
             if existing and existing["score"] >= score and (existing.get("size") or 0) >= (size_bytes or 0):
                 return
 
+            public_type = (
+                (media_type if "mpegurl" in media_type else "application/vnd.apple.mpegurl")
+                if (is_hls_hint or (not is_video_hint and label.startswith("HLS")))
+                else (media_type or label or "Media stream")
+            )
             candidates[url] = {
                 "url": url,
-                "type": label or media_type or "Media stream",
+                "type": public_type,
+                "label": label or public_type,
                 "status": response.status,
                 "score": score,
                 "size": size_bytes or 0,
@@ -733,7 +739,6 @@ def _sorted_public_candidates(candidates: dict) -> list[dict]:
             "url": item["url"],
             "type": item["type"],
             "status": item["status"],
-            "size": item.get("size", 0),
         }
         for item in ranked[:20]
     ]
@@ -1009,8 +1014,10 @@ def extract_media_from_page(url: str, progress, cancel: threading.Event) -> dict
             )
             return {
                 "url": best["url"],
-                "type": best["type"],
+                "type": (candidates.get(best["url"]) or {}).get("label") or best["type"],
                 "headers": candidate_headers.get(best["url"], {}),
+                "candidate_headers": dict(candidate_headers),
+                "candidate_meta": _build_candidate_meta(candidates, candidate_headers),
                 "title": page_title,
                 "blocked_ads": total_blocked_ads + total_blocked_popups,
                 "candidates": ranked,
@@ -1159,10 +1166,88 @@ def run_safe_browser(url: str, session: dict, cancel: threading.Event):
                 pass
 
 
-def run_browser_capture(url, session, cancel):
+def run_headless_media_sniff(url: str, cancel: threading.Event, progress=None):
+    """Run headless ad-free media extraction and return (candidates, title, blocked_ads)."""
+    cb = progress if callable(progress) else (lambda *_args: None)
+    extracted = extract_media_from_page(url, cb, cancel)
+    all_headers = extracted.get("candidate_headers") or {}
+    all_meta = extracted.get("candidate_meta") or {}
+    default_headers = extracted.get("headers") or {}
+    default_referer = default_headers.get("Referer")
+    ranked = []
+    for item in extracted.get("candidates") or []:
+        u = item["url"]
+        item_headers = all_headers.get(u) or (default_headers if u == extracted.get("url") else {})
+        item_meta = all_meta.get(u) or {}
+        ranked.append({
+            "url": u,
+            "type": item.get("type") or "Media stream",
+            "label": item_meta.get("label") or item.get("type") or "Media stream",
+            "size": item_meta.get("size") or 0,
+            "referer": item_meta.get("referer") or item_headers.get("Referer") or default_referer,
+            "headers": item_headers or None,
+        })
+    if not ranked and extracted.get("url"):
+        ranked.append({
+            "url": extracted["url"],
+            "type": extracted.get("type") or "Media stream",
+            "label": extracted.get("type") or "Media stream",
+            "size": 0,
+            "referer": default_referer,
+            "headers": default_headers,
+        })
+    return ranked, extracted.get("title") or "", int(extracted.get("blocked_ads") or 0)
+
+
+def _build_candidate_meta(candidates_map: dict, candidate_headers: dict) -> dict:
+    meta = {}
+    for item in candidates_map.values():
+        u = item["url"]
+        hdrs = candidate_headers.get(u) or {}
+        meta[u] = {
+            "url": u,
+            "type": item.get("type") or "Media stream",
+            "label": item.get("label") or item.get("type") or "Media stream",
+            "score": item.get("score", 0),
+            "size": item.get("size", 0),
+            "referer": hdrs.get("Referer"),
+        }
+    return meta
+
+
+def run_browser_capture(url, session, cancel, mode="interactive"):
     url_error = public_http_url_error(url)
     if url_error:
         raise ValueError(url_error)
+    session.setdefault("candidate_headers", {})
+    session.setdefault("candidate_meta", {})
+
+    if mode == "auto":
+        session.update(
+            state="opening",
+            message="Memindai sumber video otomatis tanpa iklan…",
+            blocked_ads=0,
+        )
+        def on_progress(_val, msg):
+            session["message"] = str(msg)
+        extracted = extract_media_from_page(url, on_progress, cancel)
+        if cancel.is_set():
+            return
+        ranked = extracted.get("candidates") or []
+        best_url = extracted.get("url")
+        hdrs = extracted.get("candidate_headers") or ({best_url: extracted.get("headers") or {}} if best_url else {})
+        meta = extracted.get("candidate_meta") or _build_candidate_meta({item["url"]: item for item in ranked}, hdrs)
+        blocked = int(extracted.get("blocked_ads") or 0)
+        session["candidates"] = ranked
+        session["candidate_headers"] = hdrs
+        session["candidate_meta"] = meta
+        session["blocked_ads"] = blocked
+        session["page_title"] = extracted.get("title") or ""
+        session["state"] = "found"
+        ad_note = f" · {blocked} iklan & pop-up diblokir." if blocked else "."
+        session["message"] = f"{len(ranked)} sumber video ditemukan{ad_note}"
+        return
+
     chrome = find_chrome()
     if not chrome:
         raise ValueError("Google Chrome atau Microsoft Edge tidak ditemukan.")
@@ -1172,10 +1257,9 @@ def run_browser_capture(url, session, cancel):
     state_box = {"drm_detected": False}
     session.update(
         state="opening",
-        message="Membuka halaman di browser sementara (pemblokir iklan aktif)…",
+        message="Membuka halaman di browser bebas iklan…",
         blocked_ads=0,
     )
-    session.setdefault("candidate_headers", {})
     browser = None
     try:
         with public_proxy() as proxy, sync_playwright() as playwright:
@@ -1194,12 +1278,14 @@ def run_browser_capture(url, session, cancel):
             page = context.new_page()
 
             def sync_session():
-                session["blocked_ads"] = state_box.get("blocked_ads", 0)
+                session["blocked_ads"] = state_box.get("blocked_ads", 0) + state_box.get("blocked_popups", 0)
                 if candidates:
-                    session["candidates"] = _sorted_public_candidates(candidates)
+                    ranked = _sorted_public_candidates(candidates)
+                    session["candidates"] = ranked
                     session["candidate_headers"] = dict(candidate_headers)
+                    session["candidate_meta"] = _build_candidate_meta(candidates, candidate_headers)
                     session["state"] = "found"
-                    blocked = state_box.get("blocked_ads", 0)
+                    blocked = session["blocked_ads"]
                     ad_note = f" ({blocked} iklan/pop-up diblokir)" if blocked else ""
                     session["message"] = f"Sumber video ditemukan{ad_note}. Pilih sumber terbaik untuk langsung mengunduh."
 
