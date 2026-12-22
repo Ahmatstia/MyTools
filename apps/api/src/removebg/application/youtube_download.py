@@ -391,14 +391,14 @@ def _run_instagram_photo_download(url, output_name, progress, cancel, proxy):
         session.close()
 
 
-def run_video_download(url, platform, quality, output_name, progress, cancel: threading.Event):
+def run_video_download(url, platform, quality, output_name, progress, cancel: threading.Event, referer: str | None = None):
     prepare_dirs()
     job = OUTPUTS / uuid.uuid4().hex[:12]
     job.mkdir()
     work = job / "work"
     try:
         progress(0.02, f"Memeriksa video {platform}…")
-        path, title = download_video(url, platform, quality, work, progress, cancel)
+        path, title = download_video(url, platform, quality, work, progress, cancel, referer=referer)
         if cancel.is_set():
             raise Cancelled("Proses dibatalkan.")
         final = job / f"{safe_name(output_name, safe_name(title, 'video'))}{path.suffix.lower()}"

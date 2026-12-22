@@ -5,10 +5,23 @@ from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import imageio_ffmpeg
+import requests
 from yt_dlp import YoutubeDL
 
 from removebg.domain import Cancelled
+from removebg.infrastructure.browser_capture import run_headless_media_sniff
 from removebg.infrastructure.public_network import public_proxy
+from removebg.infrastructure.universal_video import (
+    DEFAULT_BROWSER_UA,
+    discover_static_candidates,
+    is_direct_media_url,
+    origin_of,
+    parse_content_length,
+    sanitize_referer,
+)
+
+MAX_DIRECT_STREAM_BYTES = 4 * 1024 * 1024 * 1024
+
 FORMATS = {
     "Terbaik": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
     "1080p": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]",
@@ -80,21 +93,34 @@ def platform_url(value, platform):
     return parsed.geturl()
 
 
-def download_video(url, platform, quality, folder: Path, progress, cancel: threading.Event):
+def download_video(url, platform, quality, folder: Path, progress, cancel: threading.Event, referer: str | None = None):
     with public_proxy() as proxy:
-        return _download_video(url, platform, quality, folder, progress, cancel, proxy.url)
+        return _download_video(url, platform, quality, folder, progress, cancel, proxy, referer=referer)
 
 
-def _download_video(url, platform, quality, folder, progress, cancel, proxy_url):
-    folder.mkdir(parents=True, exist_ok=True)
+def _find_downloaded_file(folder: Path) -> Path | None:
+    files = [
+        path
+        for path in folder.glob("video.*")
+        if path.is_file() and path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".mp3", ".m4a"}
+    ]
+    return files[0] if files else None
 
+
+def _clear_work_files(folder: Path):
+    for path in folder.glob("video.*"):
+        if path.is_file():
+            path.unlink(missing_ok=True)
+
+
+def _build_ytdlp_options(platform, quality, folder: Path, progress, cancel: threading.Event, proxy_url: str, referer: str | None = None):
     def report_download(state):
         if cancel.is_set():
             raise Cancelled("Proses dibatalkan.")
         if state.get("status") == "downloading":
             total = state.get("total_bytes") or state.get("total_bytes_estimate") or 0
             fraction = state.get("downloaded_bytes", 0) / total if total else 0
-            progress(min(0.95, fraction), f"Mengunduh video {platform}…")
+            progress(min(0.95, 0.2 + fraction * 0.75 if platform == "Link umum" else fraction), f"Mengunduh video {platform}…")
 
     ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
     options = {
@@ -115,6 +141,15 @@ def _download_video(url, platform, quality, folder, progress, cancel, proxy_url)
         "retries": 3,
         "progress_hooks": [report_download],
     }
+    if platform == "Link umum":
+        headers = {"User-Agent": DEFAULT_BROWSER_UA}
+        clean_ref = sanitize_referer(referer)
+        if clean_ref:
+            headers["Referer"] = clean_ref
+            ref_origin = origin_of(clean_ref)
+            if ref_origin:
+                headers["Origin"] = ref_origin
+        options["http_headers"] = headers
     if quality == "Audio":
         options["format"] = "bestaudio/best"
         options.pop("merge_output_format", None)
@@ -123,26 +158,196 @@ def _download_video(url, platform, quality, folder, progress, cancel, proxy_url)
             "preferredcodec": "mp3",
             "preferredquality": "192",
         }]
+    return options
+
+
+def _download_direct_stream(media_url: str, referer: str | None, folder: Path, progress, cancel: threading.Event, proxy) -> Path | None:
+    """Fallback direct HTTP download through public_proxy for raw MP4/WebM links that yt-dlp rejects."""
+    clean_url = platform_url(media_url, "Link umum")
+    headers = {"User-Agent": DEFAULT_BROWSER_UA}
+    clean_ref = sanitize_referer(referer)
+    if clean_ref:
+        headers["Referer"] = clean_ref
+        ref_origin = origin_of(clean_ref)
+        if ref_origin:
+            headers["Origin"] = ref_origin
+    session = requests.Session()
+    session.trust_env = False
+    session.proxies = proxy.requests
+    try:
+        with session.get(clean_url, headers=headers, stream=True, timeout=(15, 45), allow_redirects=True) as response:
+            response.raise_for_status()
+            content_type = response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            ext_map = {
+                "video/mp4": ".mp4",
+                "video/webm": ".webm",
+                "video/quicktime": ".mov",
+                "video/x-m4v": ".m4v",
+            }
+            ext = ext_map.get(content_type)
+            if not ext:
+                path_lower = urlparse(response.url or clean_url).path.lower()
+                for candidate_ext in (".mp4", ".webm", ".mov", ".m4v"):
+                    if path_lower.endswith(candidate_ext):
+                        ext = candidate_ext
+                        break
+            if not ext or (content_type and "html" in content_type):
+                return None
+            total = parse_content_length(response.headers.get("Content-Length"))
+            if total > MAX_DIRECT_STREAM_BYTES:
+                return None
+            target = folder / f"video{ext}"
+            received = 0
+            with target.open("wb") as handle:
+                for chunk in response.iter_content(chunk_size=256 * 1024):
+                    if cancel.is_set():
+                        raise Cancelled("Proses dibatalkan.")
+                    if not chunk:
+                        continue
+                    received += len(chunk)
+                    if received > MAX_DIRECT_STREAM_BYTES:
+                        target.unlink(missing_ok=True)
+                        return None
+                    handle.write(chunk)
+                    fraction = received / total if total else 0
+                    progress(min(0.95, 0.25 + fraction * 0.7), "Mengunduh aliran video langsung…")
+            if received <= 0:
+                target.unlink(missing_ok=True)
+                return None
+            return target
+    except Cancelled:
+        raise
+    except requests.RequestException:
+        return None
+    finally:
+        session.close()
+
+
+def _try_candidate_list(candidates: list[dict], quality: str, folder: Path, progress, cancel: threading.Event, proxy, fallback_title: str):
+    last_error = None
+    for index, candidate in enumerate(candidates[:5], 1):
+        if cancel.is_set():
+            raise Cancelled("Proses dibatalkan.")
+        candidate_url = candidate["url"]
+        candidate_ref = candidate.get("referer")
+        label = candidate.get("label") or "stream"
+        progress(0.2, f"Mengunduh sumber {label} ({index}/{min(len(candidates), 5)})…")
+        _clear_work_files(folder)
+        options = _build_ytdlp_options("Link umum", quality, folder, progress, cancel, proxy.url, referer=candidate_ref)
+        try:
+            with YoutubeDL(options) as downloader:
+                info = downloader.extract_info(platform_url(candidate_url, "Link umum"), download=True)
+            downloaded = _find_downloaded_file(folder)
+            if downloaded:
+                title = (info or {}).get("title") or fallback_title or "Video"
+                if title.lower() in {"master", "index", "playlist", "video"} and fallback_title:
+                    title = fallback_title
+                return downloaded, title
+        except Cancelled:
+            raise
+        except Exception as error:
+            last_error = error
+            # For non-HLS direct files, also try direct proxy-guarded HTTP stream download.
+            if ".m3u8" not in candidate_url.lower() and "mpegurl" not in (candidate.get("type") or "").lower():
+                direct_file = _download_direct_stream(candidate_url, candidate_ref, folder, progress, cancel, proxy)
+                if direct_file:
+                    return direct_file, fallback_title or "Video"
+    if last_error:
+        raise last_error
+    return None
+
+
+def _download_video(url, platform, quality, folder, progress, cancel, proxy, referer: str | None = None):
+    folder.mkdir(parents=True, exist_ok=True)
+    clean_url = platform_url(url, platform)
+    options = _build_ytdlp_options(platform, quality, folder, progress, cancel, proxy.url, referer=referer)
     try:
         with YoutubeDL(options) as downloader:
-            info = downloader.extract_info(platform_url(url, platform), download=True)
+            info = downloader.extract_info(clean_url, download=True)
     except Cancelled:
         raise
     except Exception as error:
-        message = str(error).lower()
-        if platform != "YouTube" or "sign in" not in message or "bot" not in message:
+        if platform == "YouTube":
+            message = str(error).lower()
+            if "sign in" not in message or "bot" not in message:
+                raise ValueError(f"Gagal mengunduh video {platform}: {error}") from error
+            progress(0, "YouTube menolak jalur standar; mencoba mode tanpa login (resolusi bisa terbatas)…")
+            retry_options = {**options, "extractor_args": {"youtube": {"player_client": ["android"]}}}
+            try:
+                with YoutubeDL(retry_options) as downloader:
+                    info = downloader.extract_info(clean_url, download=True)
+            except Cancelled:
+                raise
+            except Exception as retry_error:
+                raise ValueError(f"Gagal mengunduh video {platform}: {retry_error}") from retry_error
+        elif platform == "Link umum":
+            return _download_universal_fallback(clean_url, referer, quality, folder, progress, cancel, proxy, error)
+        else:
             raise ValueError(f"Gagal mengunduh video {platform}: {error}") from error
 
-        progress(0, "YouTube menolak jalur standar; mencoba mode tanpa login (resolusi bisa terbatas)…")
-        retry_options = {**options, "extractor_args": {"youtube": {"player_client": ["android"]}}}
+    downloaded = _find_downloaded_file(folder)
+    if not downloaded:
+        raise ValueError("File video tidak ditemukan setelah proses unduh.")
+    return downloaded, (info or {}).get("title") or f"Video {platform}"
+
+
+def _download_universal_fallback(clean_url, referer, quality, folder: Path, progress, cancel: threading.Event, proxy, initial_error):
+    """Multi-stage ad-free extractor for arbitrary video embed pages (e.g. serverhoss.com/e/...)."""
+    if cancel.is_set():
+        raise Cancelled("Proses dibatalkan.")
+
+    # Direct file fallback first if URL already looks like a direct media file.
+    if is_direct_media_url(clean_url) and ".m3u8" not in clean_url.lower():
+        direct_file = _download_direct_stream(clean_url, referer, folder, progress, cancel, proxy)
+        if direct_file:
+            return direct_file, "Video Link umum"
+
+    # Stage 2: Fast ad-free HTML + safe Dean Edwards JS unpacker + embed iframe discovery.
+    progress(0.06, "Membongkar halaman pemutar tanpa iklan…")
+    static_candidates, page_title = discover_static_candidates(clean_url, proxy.requests, cancel=cancel)
+    if cancel.is_set():
+        raise Cancelled("Proses dibatalkan.")
+    if static_candidates:
         try:
-            with YoutubeDL(retry_options) as downloader:
-                info = downloader.extract_info(platform_url(url, platform), download=True)
+            result = _try_candidate_list(static_candidates, quality, folder, progress, cancel, proxy, page_title)
+            if result:
+                return result
         except Cancelled:
             raise
-        except Exception as retry_error:
-            raise ValueError(f"Gagal mengunduh video {platform}: {retry_error}") from retry_error
-    files = [path for path in folder.glob("video.*") if path.is_file() and path.suffix.lower() in {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".mp3", ".m4a"}]
-    if not files:
-        raise ValueError("File video tidak ditemukan setelah proses unduh.")
-    return files[0], info.get("title") or f"Video {platform}"
+        except Exception:
+            pass
+
+    # Stage 3: Invisible ad-shielded headless browser sniffing (blocks popups/ads, auto-clicks play).
+    try:
+        sniffed_candidates, browser_title, blocked_ads = run_headless_media_sniff(clean_url, cancel, progress=progress)
+    except Cancelled:
+        raise
+    except Exception as sniff_error:
+        raise ValueError(
+            "Gagal menemukan video otomatis dari tautan ini. "
+            f"Coba gunakan 'Buka browser bebas iklan' lalu tekan Play. ({sniff_error})"
+        ) from initial_error
+
+    if cancel.is_set():
+        raise Cancelled("Proses dibatalkan.")
+    if sniffed_candidates:
+        if blocked_ads:
+            progress(0.18, f"Sumber ditemukan ({blocked_ads} iklan & pop-up diblokir). Mulai mengunduh…")
+        try:
+            result = _try_candidate_list(
+                sniffed_candidates, quality, folder, progress, cancel, proxy, browser_title or page_title,
+            )
+            if result:
+                return result
+        except Cancelled:
+            raise
+        except Exception as candidate_error:
+            raise ValueError(
+                f"Aliran video terdeteksi tetapi gagal diunduh ({candidate_error}). "
+                "Coba gunakan 'Pindai sumber' atau 'Buka browser bebas iklan' untuk memilih sumber lain."
+            ) from candidate_error
+
+    raise ValueError(
+        "Tidak ditemukan aliran video publik dari tautan ini. "
+        "Gunakan 'Buka browser bebas iklan', tekan Play pada video, lalu pilih sumber yang terdeteksi."
+    ) from initial_error

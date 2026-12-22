@@ -602,7 +602,13 @@ def run_job(job, payload):
                         metadata = {"title": result["title"], "size": result["size"]}
                 else:
                     result = run_video_download(
-                        url, platform, payload.get("quality", "Terbaik"), payload.get("name", ""), progress, cancel,
+                        url,
+                        platform,
+                        payload.get("quality", "Terbaik"),
+                        payload.get("name", ""),
+                        progress,
+                        cancel,
+                        referer=payload.get("referer"),
                     )
                     files = {"result": register_file(job, "result", result["path"], Path(result["path"]).name, inline=True)}
                     metadata = {"title": result["title"], "size": result["size"]}
@@ -1057,33 +1063,42 @@ def save_corrections(job_id, payload, kind):
     return {"ok": True}
 
 
-def run_media_capture(capture_id, url):
+def run_media_capture(capture_id, url, mode="auto"):
     capture = media_captures[capture_id]
     try:
-        run_browser_capture(url, capture, capture["cancel"])
+        run_browser_capture(url, capture, capture["cancel"], mode=mode)
     except Exception as error:
         logger.info("Generic media capture failed: %s", error)
         capture.update(state="failed", message=str(error))
 
 
 @app.post("/api/media-captures")
-def create_media_capture(url: str = Form(...)):
+def create_media_capture(url: str = Form(...), mode: str = Form("auto")):
     from removebg.infrastructure.youtube_video import platform_url
 
     try:
         clean_url = platform_url(url, "Link umum")
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+    capture_mode = "interactive" if mode == "interactive" else "auto"
     capture_id = uuid.uuid4().hex
     capture = {
         "id": capture_id,
+        "mode": capture_mode,
         "state": "queued",
-        "message": "Menyiapkan browser sementara…",
+        "message": (
+            "Memindai sumber video otomatis tanpa iklan…"
+            if capture_mode == "auto"
+            else "Menyiapkan browser bebas iklan…"
+        ),
         "candidates": [],
+        "candidate_meta": {},
+        "blocked_ads": 0,
+        "page_title": "",
         "cancel": threading.Event(),
     }
     media_captures[capture_id] = capture
-    threading.Thread(target=run_media_capture, args=(capture_id, clean_url), daemon=True).start()
+    threading.Thread(target=run_media_capture, args=(capture_id, clean_url, capture_mode), daemon=True).start()
     return {key: value for key, value in capture.items() if key not in {"cancel"}}
 
 

@@ -350,3 +350,126 @@ def test_tiktok_media_url_must_use_https_cdn(url):
 
 def test_tiktok_media_url_accepts_tiktok_cdn_subdomain():
     assert youtube_download._is_tiktok_cdn_url("https://v16m.tiktokcdn-us.com/video.mp4")
+
+
+def test_universal_ad_filter_blocks_popups_and_allows_embed_hosts():
+    from removebg.infrastructure import universal_video
+
+    assert universal_video.is_ad_url("https://cdn.popads.net/pop.js")
+    assert universal_video.is_ad_url("https://syndication.exoclick.com/splash.php")
+    assert universal_video.is_ad_url("https://example.org/ads/vast/preroll.mp4")
+    assert not universal_video.is_ad_url("https://serverhoss.com/e/7vin23qc9irl")
+    assert not universal_video.is_ad_url("https://cdn.streamhost.org/hls/master.m3u8")
+
+
+def test_universal_packer_unpacks_dean_edwards_without_eval():
+    from removebg.infrastructure import universal_video
+
+    packed = (
+        "eval(function(p,a,c,k,e,d){e=function(c){return c};if(!''.replace(/^/,String))"
+        "{while(c--){d[c]=k[c]||c}k=[function(e){return d[e]}];e=function(){return'\\\\w+'};"
+        "c=1};while(c--){if(k[c]){p=p.replace(new RegExp('\\\\b'+e(c)+'\\\\b','g'),k[c])}}return p}"
+        "('0.1({2:\"3://4.5/6/7.8\"});',9,9,'player|setup|file|https|cdn|example|hls|master|m3u8'.split('|'),0,{}))"
+    )
+    unpacked = universal_video.unpack_packer_scripts(packed)
+    assert len(unpacked) == 1
+    assert 'https://cdn.example/hls/master.m3u8' in unpacked[0]
+
+
+def test_universal_html_extraction_ranks_master_hls_and_skips_ads_and_private_urls():
+    from removebg.infrastructure import universal_video
+
+    html = """
+    <html>
+      <head><title>Sample Embed Clip</title></head>
+      <body>
+        <script>
+          var ad = "https://popads.net/vast/preroll.mp4";
+          var secret = "http://127.0.0.1:7860/internal.mp4";
+          var preview = "https://cdn.example.org/thumb_preview.mp4";
+          eval(function(p,a,c,k,e,d){return p}('0:\"1://2.3.4/5/6.7\"',8,8,'file|https|cdn|example|org|hls|master|m3u8'.split('|'),0,{}));
+        </script>
+        <iframe src="https://embed2.example.org/frame/abc"></iframe>
+        <iframe src="https://ads.exoclick.com/banner"></iframe>
+      </body>
+    </html>
+    """
+    candidates, iframes, title = universal_video.extract_media_from_html(
+        html, "https://serverhoss.com/e/7vin23qc9irl"
+    )
+    assert title == "Sample Embed Clip"
+    assert candidates[0]["url"] == "https://cdn.example.org/hls/master.m3u8"
+    assert candidates[0]["referer"] == "https://serverhoss.com/e/7vin23qc9irl"
+    assert all("popads.net" not in item["url"] for item in candidates)
+    assert all("127.0.0.1" not in item["url"] for item in candidates)
+    assert iframes == ["https://embed2.example.org/frame/abc"]
+
+
+def test_universal_referer_sanitization_and_content_length():
+    from removebg.infrastructure import universal_video
+
+    assert universal_video.sanitize_referer("https://serverhoss.com/e/7vin23qc9irl") == "https://serverhoss.com/e/7vin23qc9irl"
+    assert universal_video.sanitize_referer("http://127.0.0.1:7860/api") is None
+    assert universal_video.sanitize_referer("https://localhost/embed") is None
+    assert universal_video.sanitize_referer("https://user:pass@example.com/embed") is None
+    assert universal_video.sanitize_referer("https://example.com/e\r\nX-Injected: 1") is None
+    assert universal_video.parse_content_length("4096") == 4096
+    assert universal_video.parse_content_length("not-a-number") == 0
+    assert universal_video.parse_content_length("-10") == 0
+
+
+def test_universal_fallback_uses_static_candidate_and_forwards_referer(tmp_path, monkeypatch):
+    calls = []
+
+    class FakeYoutubeDL:
+        def __init__(self, options):
+            self.options = options
+            calls.append(options)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def extract_info(self, url, download):
+            assert download is True
+            if url == "https://serverhoss.com/e/7vin23qc9irl":
+                raise Exception("Unsupported URL")
+            assert url == "https://cdn.example.org/hls/master.m3u8"
+            assert self.options["http_headers"]["Referer"] == "https://serverhoss.com/e/7vin23qc9irl"
+            assert self.options["http_headers"]["Origin"] == "https://serverhoss.com"
+            (tmp_path / "video.mp4").write_bytes(b"mp4data")
+            return {"title": "master"}
+
+    monkeypatch.setattr(youtube_video, "YoutubeDL", FakeYoutubeDL)
+    monkeypatch.setattr(
+        youtube_video,
+        "discover_static_candidates",
+        lambda *_args, **_kwargs: (
+            [{
+                "url": "https://cdn.example.org/hls/master.m3u8",
+                "type": "application/vnd.apple.mpegurl",
+                "label": "HLS Master (.m3u8)",
+                "score": 113,
+                "referer": "https://serverhoss.com/e/7vin23qc9irl",
+                "origin": "https://serverhoss.com",
+            }],
+            "Clean Embed Video",
+        ),
+    )
+
+    progress = []
+    downloaded, title = youtube_video.download_video(
+        "https://serverhoss.com/e/7vin23qc9irl",
+        "Link umum",
+        "Terbaik",
+        tmp_path,
+        lambda value, message: progress.append((value, message)),
+        threading.Event(),
+    )
+
+    assert downloaded == tmp_path / "video.mp4"
+    assert title == "Clean Embed Video"
+    assert len(calls) == 2
+
